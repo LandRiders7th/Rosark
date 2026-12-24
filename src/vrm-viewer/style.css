@@ -211,6 +211,19 @@ body.pan-mode #view:active {
   transition: background-color 120ms ease, color 120ms ease;
 }
 
+/* In the desktop avatar window the toolbar buttons sit beside the hold line
+   and stay out of sight until the pointer is directly over a button. */
+body.window-mode .chatbar-tools button {
+  opacity: 0;
+  transition: opacity 120ms ease, background-color 120ms ease,
+    color 120ms ease;
+}
+
+body.window-mode .chatbar-tools button:hover,
+body.window-mode .chatbar-tools button:focus-visible {
+  opacity: 1;
+}
+
 .chatbar-tools button:hover {
   background: var(--chat-button-bg-hover, rgba(60, 60, 72, 0.9));
 }
