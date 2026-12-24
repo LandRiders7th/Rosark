@@ -1307,6 +1307,7 @@ APPEARANCE_PROFILE_KEYS = (
     "app_frame_border",
     "app_frame_round_corners",
     "app_frame_corner_radius",
+    "front_frame_layers",
     "chat_bubble_user",
     "chat_bubble_user_alpha",
     "chat_bubble_assistant",
@@ -2010,6 +2011,13 @@ CSS = """
 }
 .theme-row-selected {
     background-color: alpha(@accent_color, 0.22);
+}
+.window-resize-grip {
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+.window-resize-grip:hover {
+    opacity: 1;
 }
 .chat-empty-state {
     opacity: 0.92;
@@ -11497,13 +11505,16 @@ def session_row_key(chat):
 class SessionSource(Gtk.Box):
     def __init__(
         self, title, collector, transcript, on_continue=None,
-        on_preview=None, cfg=None,
+        on_preview=None, cfg=None, on_add_folder=None,
+        on_remove_folder=None,
     ):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._collector = collector
         self._transcript = transcript
         self._on_continue = on_continue
         self._on_preview = on_preview
+        self._on_add_folder = on_add_folder
+        self._on_remove_folder = on_remove_folder
         self._cfg = cfg if isinstance(cfg, dict) else load_config()
         self._chat_rows = {}
         self._groups = {}
@@ -11565,6 +11576,10 @@ class SessionSource(Gtk.Box):
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.listbox.connect("row-selected", self._on_selected)
+        list_right = Gtk.GestureClick()
+        list_right.set_button(3)
+        list_right.connect("pressed", self._on_listbox_right_click)
+        self.listbox.add_controller(list_right)
         left_scroll = Gtk.ScrolledWindow()
         left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         left_scroll.set_vexpand(True)
@@ -11600,9 +11615,72 @@ class SessionSource(Gtk.Box):
         box.add_css_class("session-context-menu-box")
         box.append(make_item("Continue", self._context_continue))
         box.append(make_item("Rename", self._context_rename))
+        box.append(make_item("Add folder…", self._context_add_folder))
         box.append(make_item("Delete", self._context_delete, destructive=True))
         menu.set_child(box)
+
+        folder_menu = Gtk.Popover()
+        folder_menu.set_parent(self)
+        folder_menu.set_has_arrow(False)
+        folder_menu.add_css_class("session-context-menu")
+        folder_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        folder_box.add_css_class("session-context-menu-box")
+        folder_box.append(make_item("Add folder…", self._context_add_folder))
+        folder_remove_item = make_item(
+            "Remove folder", self._context_remove_folder, destructive=True
+        )
+        folder_box.append(folder_remove_item)
+        folder_menu.set_child(folder_box)
+        self._folder_menu = folder_menu
+        self._folder_remove_item = folder_remove_item
+        self._folder_menu_folder = ""
         return menu
+
+    def _context_add_folder(self):
+        if callable(self._on_add_folder):
+            self._on_add_folder()
+
+    def _context_remove_folder(self):
+        folder = str(getattr(self, "_folder_menu_folder", "") or "")
+        if not folder:
+            return
+        if callable(self._on_remove_folder):
+            self._on_remove_folder(folder)
+        else:
+            self._remove_folder(folder)
+
+    def _on_listbox_right_click(self, _controller, _n_press, x, y):
+        try:
+            row = self.listbox.get_row_at_y(int(y))
+        except (AttributeError, TypeError, ValueError):
+            row = None
+        if row is not None:
+            return False
+        self._show_folder_menu("", self.listbox, x, y)
+        return True
+
+    def _show_folder_menu(self, folder, row, x, y):
+        self._folder_menu_folder = str(folder or "")
+        custom = bool(
+            getattr(self, "_folder_menu_folder", "") in self._custom_folders
+        )
+        try:
+            self._folder_remove_item.set_visible(custom)
+        except (AttributeError, TypeError):
+            pass
+        px, py = int(x), int(y)
+        try:
+            ok, point = row.compute_point(
+                self, Graphene.Point().init(float(x), float(y))
+            )
+            if ok:
+                px, py = int(point.x), int(point.y)
+        except Exception:  # noqa: BLE001
+            pass
+        self._folder_menu.set_pointing_to(
+            Gdk.Rectangle(x=px, y=py, width=1, height=1)
+        )
+        self._folder_menu.popup()
 
     def _context_chat(self):
         row = self._context_row
@@ -11682,18 +11760,21 @@ class SessionSource(Gtk.Box):
         label.set_hexpand(True)
         box.append(label)
         if folder in self._custom_folders:
-            remove_btn = Gtk.Button.new_from_icon_name("edit-delete-symbolic")
-            remove_btn.add_css_class("flat")
-            remove_btn.add_css_class("session-folder-remove")
-            remove_btn.set_tooltip_text(
-                "Remove folder (its sessions return to their original groups)"
-            )
-            remove_btn.connect(
-                "clicked", lambda _b, f=folder: self._remove_folder(f)
-            )
-            box.append(remove_btn)
+            try:
+                label.set_tooltip_text("Right-click to remove this folder")
+            except (AttributeError, TypeError):
+                pass
         header.set_child(box)
         self._add_folder_drop_target(header, folder)
+        header_click = Gtk.GestureClick()
+        header_click.set_button(3)
+        header_click.connect(
+            "pressed",
+            lambda _c, _n, x, y, _h=header, _f=folder: self._show_folder_menu(
+                _f, _h, x, y
+            ),
+        )
+        header.add_controller(header_click)
         self.listbox.append(header)
 
     def _make_chat_row(self, chat):
@@ -12554,10 +12635,6 @@ class SessionsPage(Gtk.Box):
         toolbar.append(action_button(
             "list-add-symbolic", "New session", self._new_session))
         toolbar.append(action_button(
-            "folder-new-symbolic", "Add folder…", self._add_folder))
-        toolbar.append(action_button(
-            "folder-symbolic", "Remove folder…", self._remove_folder_dialog))
-        toolbar.append(action_button(
             "document-export-symbolic", "Export session", self._export_session))
         toolbar.append(action_button(
             "fork-symbolic", "Fork session", self._fork_session))
@@ -12569,31 +12646,45 @@ class SessionsPage(Gtk.Box):
         self.sources = {
             "aistack": SessionSource(
                 "Rosark", collect_aistack_sessions, aistack_session_transcript,
-                on_continue, on_preview=on_preview, cfg=self._cfg
+                on_continue, on_preview=on_preview, cfg=self._cfg,
+                on_add_folder=self._add_folder,
+                on_remove_folder=self.remove_custom_folder
             ),
             "opencode": SessionSource(
                 "OpenCode", collect_opencode, opencode_transcript,
-                on_continue, on_preview=on_preview, cfg=self._cfg
+                on_continue, on_preview=on_preview, cfg=self._cfg,
+                on_add_folder=self._add_folder,
+                on_remove_folder=self.remove_custom_folder
             ),
             "lmstudio": SessionSource(
                 "LM Studio", collect_lmstudio, lmstudio_transcript,
-                on_continue, on_preview=on_preview, cfg=self._cfg
+                on_continue, on_preview=on_preview, cfg=self._cfg,
+                on_add_folder=self._add_folder,
+                on_remove_folder=self.remove_custom_folder
             ),
             "lu": SessionSource(
                 "Locally Uncensored", collect_lu, lu_transcript,
-                on_continue, on_preview=on_preview, cfg=self._cfg
+                on_continue, on_preview=on_preview, cfg=self._cfg,
+                on_add_folder=self._add_folder,
+                on_remove_folder=self.remove_custom_folder
             ),
             "hermes": SessionSource(
                 "Hermes", collect_hermes, hermes_transcript,
-                on_continue, on_preview=on_preview, cfg=self._cfg
+                on_continue, on_preview=on_preview, cfg=self._cfg,
+                on_add_folder=self._add_folder,
+                on_remove_folder=self.remove_custom_folder
             ),
             "strata": SessionSource(
                 "Strata", collect_strata, strata_transcript,
-                on_continue, on_preview=on_preview, cfg=self._cfg
+                on_continue, on_preview=on_preview, cfg=self._cfg,
+                on_add_folder=self._add_folder,
+                on_remove_folder=self.remove_custom_folder
             ),
             "gpt4all": SessionSource(
                 "GPT4All", collect_gpt4all, gpt4all_transcript,
-                on_continue, on_preview=on_preview, cfg=self._cfg
+                on_continue, on_preview=on_preview, cfg=self._cfg,
+                on_add_folder=self._add_folder,
+                on_remove_folder=self.remove_custom_folder
             ),
         }
         stack = Gtk.Stack()
@@ -13765,7 +13856,7 @@ class FrontImageLayer(AnimatedImageLayer):
             pass
         try:
             self.set_tooltip_text(
-                os.path.basename(str(path or "")) + " — Alt-drag to move"
+                os.path.basename(str(path or "")) + " — position in Theme library preview"
             )
         except (AttributeError, TypeError):
             pass
@@ -13906,9 +13997,11 @@ class BackFrameLayer(AnimatedImageLayer):
         self.add_controller(gesture)
 
     def set_frame_active(self, active):
-        self._frame_active = bool(active)
+        # Frame images are positioned from the Theme library preview only;
+        # never let the live program window's back frame be dragged.
+        self._frame_active = False
         try:
-            self.set_can_target(self._frame_active)
+            self.set_can_target(False)
         except (AttributeError, TypeError):
             pass
 
@@ -15277,6 +15370,25 @@ class MainWindow(Adw.ApplicationWindow):
             self.theme_swatch.set_color(accent)
         self._update_avatar_slot_bg()
         self._apply_appearance_layers()
+        try:
+            raw_hold = ""
+            if self.cfg.get("hold_line_custom_color"):
+                raw_hold = str(self.cfg.get("hold_line_color") or "").strip()
+            if re.fullmatch(r"#[0-9a-fA-F]{6}", raw_hold) or re.fullmatch(
+                r"#[0-9a-fA-F]{3}", raw_hold
+            ):
+                self._resize_grip_color = accent_hex(raw_hold)
+            else:
+                self._resize_grip_color = "#%06x" % self.current_colors.get(
+                    "fg", 0xF2F2F2
+                )
+        except Exception:  # noqa: BLE001
+            self._resize_grip_color = "#f2f2f5"
+        for grip in getattr(self, "_resize_grips", []):
+            try:
+                grip.queue_draw()
+            except (AttributeError, TypeError):
+                pass
         area = getattr(self, "mic_meter_area", None)
         if area is not None and hasattr(self, "_token_request_active"):
             area.queue_draw()
@@ -15391,7 +15503,7 @@ class MainWindow(Adw.ApplicationWindow):
             )
             frame_layer.set_visible(True)
             if hasattr(frame_layer, "set_frame_active"):
-                frame_layer.set_frame_active(True)
+                frame_layer.set_frame_active(False)
         else:
             frame_layer.clear()
             frame_layer.set_visible(False)
@@ -15580,7 +15692,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.sessions_split.set_content(self.view_stack)
         self.sessions_split.set_collapsed(True)
         self.sessions_split.set_show_sidebar(False)
-        self.sessions_split.set_sidebar_width_fraction(0.46)
+        self.sessions_split.set_sidebar_width_fraction(1.0 / 3.0)
         # A small minimum keeps the window resizable on narrow screens; the
         # fraction is raised dynamically when the window is phone-sized.
         self.sessions_split.set_min_sidebar_width(0)
@@ -15622,6 +15734,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app_frame_layer._on_moved = self._on_back_frame_moved
         self.app_frame_layer._container = self.app_root_overlay
         self.set_content(self.app_root_overlay)
+        self._build_window_resize_grips()
         self._apply_appearance_layers()
         key_modifiers = Gtk.EventControllerKey()
         try:
@@ -15653,6 +15766,101 @@ class MainWindow(Adw.ApplicationWindow):
         self.add_controller(front_drag)
         self.connect("map", self._on_window_mapped)
         self._on_window_size_changed()
+
+    def _build_window_resize_grips(self):
+        root = getattr(self, "app_root_overlay", None)
+        if root is None:
+            return
+        self._resize_grips = []
+        specs = (
+            ("nw", Gdk.SurfaceEdge.NORTH_WEST, Gtk.Align.START, Gtk.Align.START, "nwse-resize"),
+            ("ne", Gdk.SurfaceEdge.NORTH_EAST, Gtk.Align.END, Gtk.Align.START, "nesw-resize"),
+            ("sw", Gdk.SurfaceEdge.SOUTH_WEST, Gtk.Align.START, Gtk.Align.END, "nesw-resize"),
+            ("se", Gdk.SurfaceEdge.SOUTH_EAST, Gtk.Align.END, Gtk.Align.END, "nwse-resize"),
+        )
+        for name, edge, halign, valign, cursor_name in specs:
+            grip = Gtk.DrawingArea()
+            grip.set_content_width(22)
+            grip.set_content_height(22)
+            grip.set_size_request(22, 22)
+            grip.set_halign(halign)
+            grip.set_valign(valign)
+            grip.set_margin_start(2 if halign == Gtk.Align.START else 0)
+            grip.set_margin_end(2 if halign == Gtk.Align.END else 0)
+            grip.set_margin_top(2 if valign == Gtk.Align.START else 0)
+            grip.set_margin_bottom(2 if valign == Gtk.Align.END else 0)
+            grip.add_css_class("window-resize-grip")
+            grip.set_tooltip_text("Drag to resize the window")
+            grip.set_draw_func(self._draw_resize_grip, name)
+            try:
+                grip.set_cursor(Gdk.Cursor.new_from_name(cursor_name))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                grip.set_can_focus(False)
+                grip.set_focus_on_click(False)
+            except (AttributeError, TypeError):
+                pass
+            click = Gtk.GestureClick()
+            click.set_button(1)
+            click.connect(
+                "pressed",
+                lambda _g, _n, _x, _y, e=edge: self._begin_window_resize(_g, e),
+            )
+            grip.add_controller(click)
+            root.add_overlay(grip)
+            self._resize_grips.append(grip)
+
+    def _draw_resize_grip(self, _area, cr, width, height, corner="nw"):
+        color = str(getattr(self, "_resize_grip_color", "") or "#f2f2f5")
+        try:
+            r, g, b = hex_rgb(color)
+        except Exception:  # noqa: BLE001
+            r, g, b = 0.95, 0.95, 0.96
+        cell = 2.8
+        step = 5.8
+        grid = step * 2 + cell
+        ox = 2.0 if "w" in corner else max(0.0, width - 2.0 - grid)
+        oy = 2.0 if "n" in corner else max(0.0, height - 2.0 - grid)
+        for i in range(3):
+            for j in range(3):
+                alpha = max(0.35, 0.95 - 0.16 * (i + j))
+                cr.set_source_rgba(r, g, b, alpha)
+                cr.rectangle(ox + i * step, oy + j * step, cell, cell)
+                cr.fill()
+
+    def _begin_window_resize(self, gesture, edge):
+        surface = self.get_surface()
+        if surface is None or not hasattr(surface, "begin_resize"):
+            return
+        device = None
+        for getter in ("get_device", "get_current_event_device"):
+            try:
+                candidate = getattr(gesture, getter)()
+            except Exception:  # noqa: BLE001
+                candidate = None
+            if candidate is not None:
+                device = candidate
+                break
+        px = py = 0.0
+        if device is not None:
+            try:
+                ok, gx, gy, _mask = surface.get_device_position(device)
+                if ok:
+                    px, py = float(gx), float(gy)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            timestamp = int(gesture.get_current_event_time())
+        except Exception:  # noqa: BLE001
+            timestamp = 0
+        try:
+            surface.begin_resize(edge, device, 1, px, py, timestamp)
+        except Exception:  # noqa: BLE001
+            try:
+                surface.begin_resize(edge, device, 1, 0.0, 0.0, timestamp)
+            except Exception:  # noqa: BLE001
+                pass
 
     def _window_dimensions(self):
         surface = self.get_surface()
@@ -16063,7 +16271,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._apply_responsive_layout(width, height)
         if width > 0 and hasattr(self, "sessions_split"):
             try:
-                fraction = 0.94 if width < 560 else 0.46
+                fraction = 1.0 / 3.0
                 if abs(
                     float(self.sessions_split.get_sidebar_width_fraction())
                     - fraction
@@ -16341,7 +16549,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._appearance_rows.append(self.app_background_duration_row)
 
         self.app_frame_enabled_row = Adw.SwitchRow()
-        self.app_frame_enabled_row.set_title("Image frames")
+        self.app_frame_enabled_row.set_title("Back Frame Layer")
         self.app_frame_enabled_row.set_subtitle(
             "Show a decorative frame image behind the program window"
         )
@@ -16354,7 +16562,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._appearance_rows.append(self.app_frame_enabled_row)
 
         self.app_frame_expander = Adw.ExpanderRow()
-        self.app_frame_expander.set_title("Image frame options")
+        self.app_frame_expander.set_title("Back Frame Layer options")
         self.app_frame_expander.set_subtitle(
             "Image, size and border; drag the frame to reposition it"
         )
@@ -16366,8 +16574,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._appearance_rows.append(self.app_frame_expander)
 
         self.app_frame_row = Adw.ActionRow()
-        self.app_frame_row.set_title("Frame image")
-        self.app_frame_row.set_subtitle("None — no decorative frame")
+        self.app_frame_row.set_title("Back frame layer image")
+        self.app_frame_row.set_subtitle("None — no back frame layer")
         frame_choose = Gtk.Button(label="Choose…")
         frame_choose.add_css_class("flat")
         frame_choose.connect("clicked", lambda *_: self._choose_app_frame_image())
@@ -16380,7 +16588,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app_frame_expander.add_row(self.app_frame_row)
 
         self.app_frame_scale_row = Adw.SpinRow.new_with_range(25, 300, 5)
-        self.app_frame_scale_row.set_title("Frame image size")
+        self.app_frame_scale_row.set_title("Back frame layer size")
         self.app_frame_scale_row.set_subtitle(
             "Percent zoom of the image behind the program window"
         )
@@ -16395,7 +16603,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app_frame_expander.add_row(self.app_frame_scale_row)
 
         self.app_frame_border_row = Adw.SpinRow.new_with_range(0, 200, 2)
-        self.app_frame_border_row.set_title("Frame border size")
+        self.app_frame_border_row.set_title("Back frame layer border size")
         self.app_frame_border_row.set_subtitle(
             "Pixels of the frame image visible around the program window"
         )
@@ -16452,7 +16660,7 @@ class MainWindow(Adw.ApplicationWindow):
         front_add_btn.add_css_class("flat")
         front_add_btn.set_valign(Gtk.Align.CENTER)
         front_add_btn.set_tooltip_text(
-            "Add a movable frame image layer to the in-chat stage"
+            "Add a frame image layer to the in-chat stage"
         )
         front_add_btn.connect(
             "clicked", lambda *_: self._add_front_frame_layers()
@@ -22057,7 +22265,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._refresh_appearance_frame_rows()
         self._apply_theme()
         self._set_chat_status(
-            "Image frames enabled" if enabled else "Image frames disabled"
+            "Back Frame Layer enabled" if enabled else "Back Frame Layer disabled"
         )
 
     def _on_app_frame_scale(self, row, _pspec=None):
@@ -22105,7 +22313,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _choose_app_frame_image(self):
         dialog = Gtk.FileDialog()
         dialog.set_title(
-            "Choose a decorative frame image (animated GIF/WebP supported)"
+            "Choose a back frame layer image (animated GIF/WebP supported)"
         )
         file_filter = image_file_filter(
             "Images (PNG, JPEG, WebP, GIF, BMP, TIFF, AVIF, SVG, ICO and more)"
@@ -22128,7 +22336,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._refresh_appearance_frame_rows()
             self._apply_theme()
             self._set_chat_status(
-                f"Frame image set to {os.path.basename(path)}"
+                f"Back frame layer set to {os.path.basename(path)}"
             )
 
         dialog.open(self, None, done)
@@ -22138,7 +22346,7 @@ class MainWindow(Adw.ApplicationWindow):
         save_config(self.cfg)
         self._refresh_appearance_frame_rows()
         self._apply_theme()
-        self._set_chat_status("Decorative frame image removed")
+        self._set_chat_status("Back frame layer image removed")
 
     def _refresh_front_layer_rows(self):
         expander = getattr(self, "front_layers_expander", None)
@@ -22163,7 +22371,7 @@ class MainWindow(Adw.ApplicationWindow):
             expander.add_row(row)
             self._front_layer_rows.append(row)
             expander.set_subtitle(
-                "Movable in-chat frame images; Alt-drag to move. Behind "
+                "In-chat frame images; position them in the Theme library preview. Behind "
                 "conversation messages, buttons, chatbox, hold line and sessions"
             )
             return
@@ -22177,8 +22385,7 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             ]
             layer_row.set_subtitle(
-                f"{entry.get('scale', 100)}% · {corner_label} · "
-                "Alt-drag to move"
+                f"{entry.get('scale', 100)}% · {corner_label}"
             )
             layer_row.set_expanded(False)
             remove_btn = Gtk.Button.new_from_icon_name("user-trash-symbolic")
@@ -22212,7 +22419,7 @@ class MainWindow(Adw.ApplicationWindow):
             corner_combo = SettingsSelectRow()
             corner_combo.set_title("Frame image corner")
             corner_combo.set_subtitle(
-                "Anchor corner; dragging near a corner also updates this"
+                "Anchor corner (updated by dragging in the Theme library preview)"
             )
             corner_combo.set_model(Gtk.StringList.new(list(FRAME_CORNER_LABELS)))
             corner_combo.set_selected(
@@ -22270,7 +22477,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._front_layer_rows.append(layer_row)
         expander.set_subtitle(
             f"{len(layers)} layer{'s' if len(layers) != 1 else ''} · "
-            "Alt-drag images in the chat stage to move them"
+            "Drag them in the Theme library preview to position them"
         )
 
     def _front_layer_entry(self, layer_id):
@@ -22545,27 +22752,28 @@ class MainWindow(Adw.ApplicationWindow):
                 pass
 
     def _sync_front_layer_move_mode(self):
+        # Frame layers are never draggable from the in-chat stage; they are
+        # positioned in the Theme library preview instead.
         widgets = [
             widget
             for _lid, widget in getattr(self, "_front_layer_widgets", [])
         ]
-        enabled = FrontImageLayer._move_modifier_down()
         for widget in widgets:
             try:
-                widget.set_move_mode(enabled)
+                widget.set_move_mode(False)
             except (AttributeError, TypeError):
                 pass
-        if self._avatar_mode() == "chat":
-            if getattr(self, "_viewer_front_move_mode", None) != enabled:
-                self._viewer_front_move_mode = enabled
-                self._send_avatar_control(
-                    {"type": "front-layers-move-mode", "enabled": enabled}
-                )
-        else:
+        if getattr(self, "_viewer_front_move_mode", None) is not None:
             self._viewer_front_move_mode = None
+            self._send_avatar_control(
+                {"type": "front-layers-move-mode", "enabled": False}
+            )
         return False
 
     def _front_layer_at_window_point(self, x, y):
+        # In-chat frame layers are positioned in the Theme library preview,
+        # not by dragging the live program window.
+        return None
         if self._avatar_mode() == "chat":
             return None
         if self.view_stack.get_visible_child_name() != "chat":
@@ -22693,8 +22901,7 @@ class MainWindow(Adw.ApplicationWindow):
                         FRAME_CORNER_VALUES.index(moved["corner"])
                     ]
                     controls["row"].set_subtitle(
-                        f"{moved.get('scale', 100)}% · {corner_label} · "
-                        "Alt-drag to move"
+                        f"{moved.get('scale', 100)}% · {corner_label}"
                     )
                 finally:
                     self._guard = previous_guard
@@ -22809,6 +23016,165 @@ class MainWindow(Adw.ApplicationWindow):
             return dict(profile.get("settings") or {})
         return snapshot_appearance_settings(self.cfg)
 
+    def _preview_image_size(self, path):
+        path = str(path or "").strip()
+        if not path or not os.path.isfile(path):
+            return 0, 0
+        try:
+            st = os.stat(path)
+            key = (path, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return 0, 0
+        cache = getattr(self, "_theme_preview_size_cache", None)
+        if cache is None:
+            cache = self._theme_preview_size_cache = {}
+        if key in cache:
+            return cache[key]
+        if len(cache) > 128:
+            cache.clear()
+        try:
+            _fmt, width, height = GdkPixbuf.Pixbuf.get_file_info(path)
+        except Exception:  # noqa: BLE001
+            width = height = 0
+        size = (max(0, int(width or 0)), max(0, int(height or 0)))
+        cache[key] = size
+        return size
+
+    def _theme_preview_pixbuf(self, path, width, height):
+        path = str(path or "").strip()
+        width = max(1, int(width))
+        height = max(1, int(height))
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            st = os.stat(path)
+            key = (path, st.st_mtime_ns, st.st_size, width, height)
+        except OSError:
+            return None
+        cache = getattr(self, "_theme_preview_pixbuf_cache", None)
+        if cache is None:
+            cache = self._theme_preview_pixbuf_cache = {}
+        if len(cache) > 48:
+            cache.clear()
+        if key in cache:
+            return cache[key]
+        try:
+            pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                path, width, height, True
+            )
+        except Exception:  # noqa: BLE001
+            pixbuf = None
+        cache[key] = pixbuf
+        return pixbuf
+
+    def _theme_preview_layers(self, width, height, snap):
+        width = max(1, int(width))
+        height = max(1, int(height))
+
+        def value(key, default=None):
+            if key in snap:
+                return snap[key]
+            return self.cfg.get(key, default)
+
+        layers = []
+        # Back frame layer (behind the program content).
+        back_path = str(value("app_frame_image", "") or "").strip()
+        if bool(value("app_frame_enabled", False)) and os.path.isfile(back_path):
+            nw, nh = self._preview_image_size(back_path)
+            if nw > 0 and nh > 0:
+                try:
+                    scale_pct = max(
+                        25,
+                        min(300, int(value("app_frame_scale", 100) or 100)),
+                    )
+                except (TypeError, ValueError):
+                    scale_pct = 100
+                factor = max(width / nw, height / nh) * (scale_pct / 100.0)
+                dw = nw * factor
+                dh = nh * factor
+                try:
+                    xf = max(
+                        0.0, min(1.0, float(value("app_frame_x", 0.5)))
+                    )
+                except (TypeError, ValueError):
+                    xf = 0.5
+                try:
+                    yf = max(
+                        0.0, min(1.0, float(value("app_frame_y", 0.5)))
+                    )
+                except (TypeError, ValueError):
+                    yf = 0.5
+                range_x = width - dw
+                range_y = height - dh
+                layers.append(
+                    {
+                        "kind": "back",
+                        "id": "back",
+                        "path": back_path,
+                        "rect": (
+                            range_x * xf,
+                            range_y * yf,
+                            dw,
+                            dh,
+                        ),
+                        "x_frac": xf,
+                        "y_frac": yf,
+                        "range_x": range_x,
+                        "range_y": range_y,
+                    }
+                )
+        # Front frame layers.
+        raw_layers = snap.get("front_frame_layers")
+        if not isinstance(raw_layers, list):
+            raw_layers = self.cfg.get("front_frame_layers")
+        if isinstance(raw_layers, list):
+            for index, entry in enumerate(raw_layers):
+                if not isinstance(entry, dict):
+                    continue
+                path = str(entry.get("path") or "").strip()
+                if not path or not os.path.isfile(path):
+                    continue
+                nw, nh = self._preview_image_size(path)
+                if nw <= 0 or nh <= 0:
+                    continue
+                try:
+                    scale_pct = max(
+                        25, min(300, int(entry.get("scale", 100) or 100))
+                    )
+                except (TypeError, ValueError):
+                    scale_pct = 100
+                fit = min(1.0, width / nw, height / nh) * (scale_pct / 100.0)
+                dw = max(8.0, round(nw * fit))
+                dh = max(8.0, round(nh * fit))
+                if dw > width or dh > height:
+                    shrink = min(width / max(1.0, dw), height / max(1.0, dh))
+                    dw = max(8.0, round(dw * shrink))
+                    dh = max(8.0, round(dh * shrink))
+                try:
+                    xf = max(0.0, min(1.0, float(entry.get("x", 0.5))))
+                except (TypeError, ValueError):
+                    xf = 0.5
+                try:
+                    yf = max(0.0, min(1.0, float(entry.get("y", 0.5))))
+                except (TypeError, ValueError):
+                    yf = 0.5
+                max_x = max(0.0, width - dw)
+                max_y = max(0.0, height - dh)
+                layers.append(
+                    {
+                        "kind": "front",
+                        "id": str(entry.get("id") or f"front-{index}"),
+                        "index": index,
+                        "path": path,
+                        "rect": (xf * max_x, yf * max_y, dw, dh),
+                        "x_frac": xf,
+                        "y_frac": yf,
+                        "range_x": max_x,
+                        "range_y": max_y,
+                    }
+                )
+        return layers
+
     def _draw_theme_preview(self, _area, cr, width, height):
         snap = self._theme_preview_snapshot()
         _dark, colors = self._appearance_preview_colors(snap)
@@ -22830,15 +23196,30 @@ class MainWindow(Adw.ApplicationWindow):
             cr.arc(x + r, y + r, r, 3.14159265359, 4.71238898038)
             cr.close_path()
 
+        layers = self._theme_preview_layers(width, height, snap)
+        # Draw frame layers under the chat mock, back first then front layers.
+        for layer in layers:
+            rx, ry, dw, dh = layer["rect"]
+            pixbuf = self._theme_preview_pixbuf(layer["path"], dw, dh)
+            if pixbuf is None:
+                continue
+            cr.save()
+            cr.rectangle(0, 0, width, height)
+            cr.clip()
+            self._draw_pixbuf_fit(cr, pixbuf, rx, ry, dw, dh)
+            cr.restore()
+
         user = self._hex_rgba(
-            snap.get("chat_bubble_user"), snap.get("chat_bubble_user_alpha", 60)
+            snap.get("chat_bubble_user", self.cfg.get("chat_bubble_user")),
+            snap.get("chat_bubble_user_alpha", 60),
         )
         assistant = self._hex_rgba(
-            snap.get("chat_bubble_assistant"),
+            snap.get("chat_bubble_assistant", self.cfg.get("chat_bubble_assistant")),
             snap.get("chat_bubble_assistant_alpha", 30),
         )
         box = self._hex_rgba(
-            snap.get("chatbox_color"), snap.get("chatbox_color_alpha", 100)
+            snap.get("chatbox_color", self.cfg.get("chatbox_color")),
+            snap.get("chatbox_color_alpha", 100),
         )
         bubble_h = max(22.0, height * 0.12)
         top = height * 0.16
@@ -22867,6 +23248,157 @@ class MainWindow(Adw.ApplicationWindow):
         cr.move_to(margin + 12, height * 0.72 + height * 0.14 / 2 + 4)
         cr.show_text("Ask anything…")
 
+        # Faint dashed outlines mark the draggable frame layers.
+        if layers:
+            cr.save()
+            cr.set_line_width(1.0)
+            cr.set_dash([4.0, 3.0])
+            for layer in layers:
+                rx, ry, dw, dh = layer["rect"]
+                active = bool(
+                    getattr(self, "_theme_preview_drag_state", None)
+                    and self._theme_preview_drag_state.get("layer", {}).get("id")
+                    == layer.get("id")
+                )
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.75 if active else 0.35)
+                cr.rectangle(rx + 0.5, ry + 0.5, max(1.0, dw - 1.0), max(1.0, dh - 1.0))
+                cr.stroke()
+            cr.restore()
+
+    def _draw_pixbuf_fit(self, cr, pixbuf, x, y, width, height):
+        pw = int(pixbuf.get_width() or 0)
+        ph = int(pixbuf.get_height() or 0)
+        if pw <= 0 or ph <= 0 or width <= 0 or height <= 0:
+            return
+        cr.save()
+        cr.translate(x, y)
+        cr.scale(width / pw, height / ph)
+        Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+    def _preview_target_settings(self):
+        profiles = normalize_appearance_profiles(self.cfg)
+        selected = self._theme_library_selected_id()
+        profile = next(
+            (p for p in profiles if str(p.get("id") or "") == selected), None
+        )
+        if profile is not None:
+            settings = profile.get("settings")
+            if not isinstance(settings, dict):
+                settings = {}
+                profile["settings"] = settings
+            return profile, settings
+        return None, self.cfg
+
+    def _on_theme_preview_drag_begin(self, area, start_x, start_y):
+        width = int(area.get_width() or 0)
+        height = int(area.get_height() or 0)
+        if width <= 0 or height <= 0:
+            return
+        snap = self._theme_preview_snapshot()
+        layers = self._theme_preview_layers(width, height, snap)
+        hit = None
+        for layer in reversed(layers):
+            rx, ry, dw, dh = layer["rect"]
+            if rx <= start_x <= rx + dw and ry <= start_y <= ry + dh:
+                hit = layer
+                break
+        if hit is None:
+            self._theme_preview_drag_state = None
+            return
+        self._theme_preview_drag_state = {
+            "layer": hit,
+            "origin_x": hit["x_frac"],
+            "origin_y": hit["y_frac"],
+            "moved": False,
+        }
+
+    def _on_theme_preview_drag_update(self, area, offset_x, offset_y):
+        state = getattr(self, "_theme_preview_drag_state", None)
+        if not state:
+            return
+        layer = state.get("layer") or {}
+        range_x = float(layer.get("range_x", 0.0) or 0.0)
+        range_y = float(layer.get("range_y", 0.0) or 0.0)
+        dx = float(offset_x or 0.0)
+        dy = float(offset_y or 0.0)
+        xf = float(state.get("origin_x", 0.5))
+        yf = float(state.get("origin_y", 0.5))
+        if abs(range_x) > 0.5:
+            xf = xf + dx / range_x
+        if abs(range_y) > 0.5:
+            yf = yf + dy / range_y
+        xf = round(max(0.0, min(1.0, xf)), 4)
+        yf = round(max(0.0, min(1.0, yf)), 4)
+        _profile, settings = self._preview_target_settings()
+        if layer.get("kind") == "back":
+            for key in (
+                "app_frame_enabled",
+                "app_frame_image",
+                "app_frame_scale",
+                "app_frame_border",
+            ):
+                if key not in settings:
+                    settings[key] = self.cfg.get(key)
+            settings["app_frame_x"] = xf
+            settings["app_frame_y"] = yf
+            settings["app_frame_corner"] = frame_corner_for_position(xf, yf)
+        else:
+            index = int(layer.get("index", -1))
+            raw = settings.get("front_frame_layers")
+            if isinstance(raw, list) and 0 <= index < len(raw) and isinstance(raw[index], dict):
+                entries = [dict(item) if isinstance(item, dict) else item for item in raw]
+                entries[index]["x"] = xf
+                entries[index]["y"] = yf
+                entries[index]["corner"] = frame_corner_for_position(xf, yf)
+                settings["front_frame_layers"] = entries
+            else:
+                fallback = self.cfg.get("front_frame_layers")
+                if isinstance(fallback, list) and 0 <= index < len(fallback) and isinstance(fallback[index], dict):
+                    entries = [dict(item) if isinstance(item, dict) else item for item in fallback]
+                    entries[index]["x"] = xf
+                    entries[index]["y"] = yf
+                    entries[index]["corner"] = frame_corner_for_position(xf, yf)
+                    settings["front_frame_layers"] = entries
+        state["moved"] = True
+        if area is not None:
+            area.queue_draw()
+
+    def _on_theme_preview_drag_end(self, area, offset_x, offset_y):
+        state = getattr(self, "_theme_preview_drag_state", None)
+        if not state:
+            return
+        self._on_theme_preview_drag_update(area, offset_x, offset_y)
+        self._theme_preview_drag_state = None
+        _profile, settings = self._preview_target_settings()
+        # Frame placement applies to the live program window immediately and
+        # is also kept in the selected theme's saved settings.
+        for key in (
+            "app_frame_enabled",
+            "app_frame_image",
+            "app_frame_scale",
+            "app_frame_border",
+            "app_frame_x",
+            "app_frame_y",
+            "app_frame_corner",
+            "front_frame_layers",
+        ):
+            if key in settings:
+                try:
+                    self.cfg[key] = json.loads(json.dumps(settings[key]))
+                except (TypeError, ValueError):
+                    self.cfg[key] = settings[key]
+        self._apply_appearance_layers()
+        self._refresh_front_layer_rows()
+        self._rebuild_front_layer_widgets(force=True)
+        self._refresh_appearance_frame_rows()
+        save_config(self.cfg)
+        if area is not None:
+            area.queue_draw()
+        self._sync_theme_library_preview()
+        self._refresh_theme_library_save_row()
+
     def _build_theme_preview_pane(self):
         pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         pane.add_css_class("library-preview")
@@ -22880,6 +23412,28 @@ class MainWindow(Adw.ApplicationWindow):
         draw.set_vexpand(True)
         draw.set_size_request(max(120, 320 - 30), 380)
         draw.set_draw_func(self._draw_theme_preview)
+        draw.set_tooltip_text(
+            "Drag back and front frame layers to position them on the window program"
+        )
+        try:
+            draw.set_cursor(Gdk.Cursor.new_from_name("grab"))
+        except Exception:  # noqa: BLE001
+            pass
+        drag = Gtk.GestureDrag()
+        drag.set_button(1)
+        drag.connect(
+            "drag-begin",
+            lambda _g, x, y, a=draw: self._on_theme_preview_drag_begin(a, x, y),
+        )
+        drag.connect(
+            "drag-update",
+            lambda _g, ox, oy, a=draw: self._on_theme_preview_drag_update(a, ox, oy),
+        )
+        drag.connect(
+            "drag-end",
+            lambda _g, ox, oy, a=draw: self._on_theme_preview_drag_end(a, ox, oy),
+        )
+        draw.add_controller(drag)
         frame = Gtk.Frame()
         frame.add_css_class("card")
         frame.set_vexpand(True)
@@ -22942,12 +23496,35 @@ class MainWindow(Adw.ApplicationWindow):
             ),
         )
         page.add(self.theme_library_group)
+        self.theme_appearance_group = Adw.PreferencesGroup(
+            title="Appearance",
+            description=(
+                "All theme and appearance options. Changes apply live; use "
+                "“Save theme” to update the theme you are editing."
+            ),
+        )
+        self.theme_save_row = Adw.ActionRow()
+        self.theme_save_row.set_title("Save changes to theme")
+        self.theme_save_row.set_visible(False)
+        self._save_theme_btn = Gtk.Button(label="Save theme")
+        self._save_theme_btn.add_css_class("suggested-action")
+        self._save_theme_btn.set_valign(Gtk.Align.CENTER)
+        self._save_theme_btn.connect(
+            "clicked", lambda *_: self._save_theme_changes()
+        )
+        self.theme_save_row.add_suffix(self._save_theme_btn)
+        self.theme_appearance_group.add(self.theme_save_row)
+        self._attach_appearance_controls(self.theme_appearance_group)
+        page.add(self.theme_appearance_group)
         toolbar.set_content(content)
         win.set_content(toolbar)
         self.theme_library_win = win
         self._theme_library_preview = preview
         self._theme_library_rows = []
         self._theme_library_row_widgets = {}
+        self._theme_library_editing = ""
+        self._theme_preview_drag_state = None
+        self._theme_preview_pixbuf_cache = {}
         existing = normalize_appearance_profiles(self.cfg)
         active_id = str(self.cfg.get("appearance_active_profile") or "")
         if existing:
@@ -22956,16 +23533,38 @@ class MainWindow(Adw.ApplicationWindow):
                 if any(str(p.get("id") or "") == active_id for p in existing)
                 else str(existing[0].get("id") or "")
             )
+            if active_id and any(
+                str(p.get("id") or "") == active_id for p in existing
+            ):
+                self._theme_library_editing = active_id
         else:
             self._theme_library_selected = ""
         self._bind_library_layout(win, content, preview, 320)
         win.connect("close-request", lambda *_a: self._close_theme_library())
         self._refresh_theme_library_rows()
+        self._refresh_appearance_controls()
         win.present()
 
     def _close_theme_library(self):
+        group = getattr(self, "theme_appearance_group", None)
+        if group is not None:
+            for row in list(getattr(self, "_appearance_rows", [])):
+                if row is None:
+                    continue
+                try:
+                    group.remove(row)
+                except Exception:  # noqa: BLE001
+                    pass
+            save_row = getattr(self, "theme_save_row", None)
+            if save_row is not None:
+                try:
+                    group.remove(save_row)
+                except Exception:  # noqa: BLE001
+                    pass
         self.theme_library_win = None
         self.theme_library_group = None
+        self.theme_appearance_group = None
+        self.theme_save_row = None
         self._theme_library_rows = []
         self._theme_library_row_widgets = {}
         self._theme_library_preview = None
@@ -22973,6 +23572,9 @@ class MainWindow(Adw.ApplicationWindow):
         self._theme_library_hint_group = None
         self._theme_search = None
         self._theme_library_selected = ""
+        self._theme_library_editing = ""
+        self._theme_preview_drag_state = None
+        self._theme_preview_pixbuf_cache = {}
         return False
 
     def _theme_profile_matches(self, profile, query):
@@ -23093,6 +23695,7 @@ class MainWindow(Adw.ApplicationWindow):
         if hint is not None:
             hint.set_subtitle(self._appearance_profiles_summary())
         self._sync_theme_library_preview()
+        self._refresh_theme_library_save_row()
 
     def _select_theme_profile(self, profile):
         if not isinstance(profile, dict):
@@ -23119,10 +23722,56 @@ class MainWindow(Adw.ApplicationWindow):
             if draw is not None:
                 draw.queue_draw()
 
+    def _refresh_theme_library_save_row(self):
+        row = getattr(self, "theme_save_row", None)
+        if row is None:
+            return
+        pid = str(getattr(self, "_theme_library_editing", "") or "")
+        profiles = normalize_appearance_profiles(self.cfg)
+        profile = next(
+            (p for p in profiles if str(p.get("id") or "") == pid), None
+        )
+        if profile is None:
+            row.set_visible(False)
+            return
+        row.set_visible(True)
+        row.set_subtitle(
+            f"Editing “{profile.get('label') or 'Theme'}” — Save theme stores "
+            "the options above into it"
+        )
+
     def _edit_appearance_profile(self, profile_id, owner=None):
         if self._apply_appearance_profile(profile_id) is None:
             return
-        self.show_appearance_editor(profile_id, owner)
+        self._theme_library_editing = str(profile_id or "")
+        self._refresh_theme_library_save_row()
+        first = getattr(self, "theme_scheme_row", None)
+        if first is not None:
+            try:
+                first.grab_focus()
+            except (AttributeError, TypeError):
+                pass
+        self._set_chat_status(
+            "Editing theme — change the options below, then Save theme"
+        )
+
+    def _save_theme_changes(self):
+        pid = str(getattr(self, "_theme_library_editing", "") or "")
+        profiles = normalize_appearance_profiles(self.cfg)
+        profile = next(
+            (p for p in profiles if str(p.get("id") or "") == pid), None
+        )
+        if profile is None:
+            return
+        profile["settings"] = snapshot_appearance_settings(self.cfg)
+        self.cfg["appearance_profiles"] = profiles
+        self.cfg["appearance_active_profile"] = pid
+        save_config(self.cfg)
+        self._refresh_appearance_controls()
+        self._refresh_theme_library_save_row()
+        self._set_chat_status(
+            f"Appearance theme saved · {profile.get('label')}"
+        )
 
     def _attach_appearance_controls(self, group):
         for row in getattr(self, "_appearance_rows", []):
@@ -23134,105 +23783,6 @@ class MainWindow(Adw.ApplicationWindow):
                 group.add(row)
             except Exception:  # noqa: BLE001
                 pass
-
-    def show_appearance_editor(self, profile_id=None, owner=None):
-        existing = getattr(self, "_appearance_editor_win", None)
-        if existing is not None:
-            try:
-                existing.close()
-            except Exception:  # noqa: BLE001
-                pass
-            if getattr(self, "_appearance_editor_group", None) is not None:
-                self._close_appearance_editor()
-        self._appearance_editor_profile = profile_id
-        win = Adw.Window()
-        win.set_title("Edit appearance")
-        win.set_transient_for(owner or self)
-        win.set_modal(True)
-        self._prepare_utility_window(win, 560, 720)
-        toolbar = Adw.ToolbarView()
-        header = Adw.HeaderBar()
-        save_btn = self._icon_label_button(
-            "document-save-symbolic", "Save", "Save these appearance options"
-        )
-        save_btn.add_css_class("suggested-action")
-        save_btn.connect("clicked", lambda *_: self._save_appearance_editor(win))
-        header.pack_end(save_btn)
-        cancel_btn = self._icon_label_button(
-            "window-close-symbolic", "Cancel", "Close without saving"
-        )
-        cancel_btn.add_css_class("flat")
-        cancel_btn.connect("clicked", lambda *_: win.close())
-        header.pack_start(cancel_btn)
-        self._fit_header_action_buttons(
-            win, [cancel_btn, save_btn], breakpoint=380
-        )
-        toolbar.add_top_bar(header)
-        page = Adw.PreferencesPage()
-        group = Adw.PreferencesGroup(
-            title="Appearance",
-            description=(
-                "Edit the current appearance; these options are saved into a "
-                "theme and reapplied whenever you use it"
-            ),
-        )
-        self._attach_appearance_controls(group)
-        page.add(group)
-        scroller = Gtk.ScrolledWindow()
-        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        scroller.set_child(page)
-        toolbar.set_content(scroller)
-        win.set_content(toolbar)
-        self._appearance_editor_group = group
-        self._appearance_editor_win = win
-        win.connect("close-request", lambda *_a: self._close_appearance_editor())
-        win.present()
-
-    def _close_appearance_editor(self):
-        group = getattr(self, "_appearance_editor_group", None)
-        if group is not None:
-            for row in list(getattr(self, "_appearance_rows", [])):
-                if row is None:
-                    continue
-                try:
-                    group.remove(row)
-                except Exception:  # noqa: BLE001
-                    pass
-        self._appearance_editor_group = None
-        self._appearance_editor_win = None
-        self._appearance_editor_profile = None
-        return False
-
-    def _save_appearance_editor(self, win):
-        profile_id = getattr(self, "_appearance_editor_profile", None)
-        if profile_id:
-            profiles = normalize_appearance_profiles(self.cfg)
-            profile = next(
-                (p for p in profiles if p.get("id") == profile_id), None
-            )
-            if profile is not None:
-                profile["settings"] = snapshot_appearance_settings(self.cfg)
-                self.cfg["appearance_profiles"] = profiles
-                self.cfg["appearance_active_profile"] = profile_id
-                save_config(self.cfg)
-                self._refresh_appearance_appearance_after_edit(profile_id)
-                self._set_chat_status(
-                    f"Appearance theme saved · {profile.get('label')}"
-                )
-        else:
-            save_config(self.cfg)
-            self._refresh_appearance_controls()
-            self._apply_theme()
-            self._set_chat_status("Appearance saved")
-        self._close_appearance_editor()
-        win.close()
-
-    def _refresh_appearance_appearance_after_edit(self, profile_id):
-        self._refresh_appearance_controls()
-        self._refresh_appearance_profile_rows()
-        if hasattr(self, "_theme_library_selected"):
-            self._theme_library_selected = str(profile_id or "")
-            self._sync_theme_library_preview()
 
     def _add_appearance_profile(self, owner=None):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -23324,6 +23874,10 @@ class MainWindow(Adw.ApplicationWindow):
             profile_id or ""
         ):
             self._theme_library_selected = ""
+        if str(getattr(self, "_theme_library_editing", "") or "") == str(
+            profile_id or ""
+        ):
+            self._theme_library_editing = ""
         save_config(self.cfg)
         self._refresh_appearance_profile_rows()
 
@@ -23428,6 +23982,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._guard = False
         self._refresh_app_background_rows()
         self._refresh_appearance_frame_rows()
+        self._refresh_front_layer_rows()
         self._refresh_appearance_profile_rows()
         self._mic_glow_cache = None
         area = getattr(self, "mic_meter_area", None)
@@ -23457,8 +24012,11 @@ class MainWindow(Adw.ApplicationWindow):
             return None
         apply_appearance_profile_to_config(self.cfg, profile)
         self._theme_library_selected = str(profile.get("id") or "")
+        self._theme_library_editing = str(profile.get("id") or "")
         save_config(self.cfg)
         self._apply_theme()
+        self._refresh_front_layer_rows()
+        self._rebuild_front_layer_widgets(force=True)
         self._refresh_appearance_controls()
         self._sync_background_slideshow()
         if announce:

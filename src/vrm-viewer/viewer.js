@@ -353,6 +353,7 @@ function finishFrontLayerDrag(send = true) {
 }
 
 function onFrontLayerPointerDown(event) {
+  return;
   if (!frontLayerMoveMode || event.button !== 0) return;
   const hit = frontLayerAtPoint(event.clientX, event.clientY);
   if (!hit) return;
@@ -384,10 +385,12 @@ function onFrontLayerPointerUp(event) {
 }
 
 function setFrontLayerMoveMode(enabled) {
-  frontLayerMoveMode = Boolean(enabled);
-  frontLayersRoot?.classList.toggle("move-mode", frontLayerMoveMode);
-  document.body.classList.toggle("front-move-mode", frontLayerMoveMode);
-  if (!frontLayerMoveMode) finishFrontLayerDrag(true);
+  // Frame layers are positioned from the Theme library preview only and are
+  // never draggable from the in-chat stage.
+  frontLayerMoveMode = false;
+  frontLayersRoot?.classList.remove("move-mode");
+  document.body.classList.remove("front-move-mode");
+  finishFrontLayerDrag(false);
 }
 
 window.addEventListener("pointerdown", onFrontLayerPointerDown, true);
