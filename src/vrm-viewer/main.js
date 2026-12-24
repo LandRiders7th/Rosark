@@ -1421,6 +1421,201 @@ let win = null;
 let avatarXid = "0";
 let lowerTimer = null;
 
+// A live corner drag can emit hundreds of pointer moves per second. Passing
+// each one straight to X11 resizes the transparent ARGB window and forces
+// Chromium to rebuild its GPU surface and WebGL buffers every time, which can
+// stall or crash the display server. Coalesce requests and apply at most one
+// actual window size change per interval, clamped to the current display.
+const WINDOW_RESIZE_INTERVAL_MS = 100;
+let pendingWindowResize = null;
+let windowResizeTimer = null;
+let lastWindowResizeAt = 0;
+let saveStateTimer = null;
+let pendingSavedBounds = null;
+let windowResizeActive = false;
+let resizeSettleTimer = null;
+
+function clampWindowSize(width, height, minWidth = 160, minHeight = 200) {
+  let maxWidth = 4096;
+  let maxHeight = 4096;
+  let workArea = null;
+  try {
+    const bounds =
+      win && !win.isDestroyed()
+        ? win.getBounds()
+        : { x: 0, y: 0, width: 1, height: 1 };
+    if (mode === "offscreen") {
+      // The hidden offscreen window is sized to the GTK chat stage, which may
+      // live on a larger secondary display than the primary the window sits
+      // on. Allow up to the largest attached display.
+      let widest = 0;
+      let tallest = 0;
+      for (const display of screen.getAllDisplays()) {
+        const area = display && (display.workArea || display.workAreaSize);
+        if (!area) continue;
+        if (Number.isFinite(area.width)) {
+          widest = Math.max(widest, Math.round(area.width));
+        }
+        if (Number.isFinite(area.height)) {
+          tallest = Math.max(tallest, Math.round(area.height));
+        }
+      }
+      if (widest > 0) maxWidth = Math.max(minWidth, widest);
+      if (tallest > 0) maxHeight = Math.max(minHeight, tallest);
+    } else {
+      const display = screen.getDisplayMatching(bounds);
+      const area =
+        (display && display.workArea) ||
+        (display && display.workAreaSize && {
+          x: bounds.x,
+          y: bounds.y,
+          width: display.workAreaSize.width,
+          height: display.workAreaSize.height,
+        });
+      if (area && Number.isFinite(area.width) && Number.isFinite(area.height)) {
+        if (Number.isFinite(area.x) && Number.isFinite(area.y)) {
+          workArea = area;
+          // Keep the top-left corner anchored during a corner drag and limit
+          // growth to the visible space remaining on the current display.
+          const availableWidth = area.x + area.width - bounds.x;
+          const availableHeight = area.y + area.height - bounds.y;
+          maxWidth = Math.max(
+            minWidth,
+            Math.min(Math.round(area.width), Math.floor(availableWidth))
+          );
+          maxHeight = Math.max(
+            minHeight,
+            Math.min(Math.round(area.height), Math.floor(availableHeight))
+          );
+        } else {
+          maxWidth = Math.max(minWidth, Math.round(area.width));
+          maxHeight = Math.max(minHeight, Math.round(area.height));
+        }
+      }
+    }
+  } catch {
+    /* keep conservative fallback bounds */
+  }
+  return {
+    width: Math.max(minWidth, Math.min(maxWidth, Math.round(width))),
+    height: Math.max(minHeight, Math.min(maxHeight, Math.round(height))),
+    workArea,
+  };
+}
+
+function applyPendingWindowResize() {
+  windowResizeTimer = null;
+  const target = pendingWindowResize;
+  pendingWindowResize = null;
+  if (!target || !win || win.isDestroyed()) return;
+  const clamped = clampWindowSize(
+    target.width,
+    target.height,
+    target.minWidth,
+    target.minHeight
+  );
+  try {
+    const bounds = win.getBounds();
+    if (bounds.width === clamped.width && bounds.height === clamped.height) return;
+    lastWindowResizeAt = Date.now();
+    // Keep the avatar inside the current display's work area. Besides keeping
+    // the controls reachable, Spout2's ximagesrc cannot capture a window that
+    // extends past the screen edge (X_ShmGetImage fails with BadMatch).
+    let nextX = bounds.x;
+    let nextY = bounds.y;
+    if (clamped.workArea) {
+      const area = clamped.workArea;
+      nextX = Math.min(
+        Math.max(nextX, area.x),
+        Math.max(area.x, area.x + area.width - clamped.width)
+      );
+      nextY = Math.min(
+        Math.max(nextY, area.y),
+        Math.max(area.y, area.y + area.height - clamped.height)
+      );
+    }
+    // Stop the X11 window capture before changing the geometry; restarting is
+    // deferred until the size settles.
+    if (mode === "window" || mode === "embed") pauseSpout2ForWindowResize();
+    // setSize keeps the top-left anchor fixed and avoids extra move/configure
+    // traffic on X11 compared with setBounds.
+    win.setSize(clamped.width, clamped.height, false);
+    if (nextX !== bounds.x || nextY !== bounds.y) {
+      win.setPosition(Math.round(nextX), Math.round(nextY), false);
+    }
+    if (mode === "window" && !preview) {
+      queueSaveState({
+        x: Math.round(nextX),
+        y: Math.round(nextY),
+        width: clamped.width,
+        height: clamped.height,
+      });
+    }
+  } catch {
+    /* window is closing */
+  }
+}
+
+function scheduleWindowResize(width, height, minWidth = 160, minHeight = 200) {
+  if (!win || win.isDestroyed()) return;
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return;
+  pendingWindowResize = { width: w, height: h, minWidth, minHeight };
+  // Stop any live window capture as soon as a resize is requested so the
+  // pipeline is gone before XConfigureWindow reaches the server.
+  if (mode === "window" || mode === "embed") pauseSpout2ForWindowResize();
+  if (windowResizeTimer) return;
+  const wait = Math.max(
+    25,
+    WINDOW_RESIZE_INTERVAL_MS - (Date.now() - lastWindowResizeAt)
+  );
+  windowResizeTimer = setTimeout(applyPendingWindowResize, wait);
+}
+
+function clearPendingWindowResize() {
+  if (windowResizeTimer) clearTimeout(windowResizeTimer);
+  windowResizeTimer = null;
+  pendingWindowResize = null;
+  if (resizeSettleTimer) clearTimeout(resizeSettleTimer);
+  resizeSettleTimer = null;
+  windowResizeActive = false;
+}
+
+// GStreamer's ximagesrc captures a live X window. Resizing that window while
+// ximagesrc is attached can deadlock the X server (confirmed: the whole
+// display stops answering while Electron is still alive). Stop the window
+// capture before resizing and only restart it once the size has settled.
+function pauseSpout2ForWindowResize() {
+  windowResizeActive = true;
+  if (mode === "window" || mode === "embed") {
+    if (spout2Process && spout2Kind === "window") spout2Stop(true);
+  }
+  if (resizeSettleTimer) clearTimeout(resizeSettleTimer);
+  resizeSettleTimer = setTimeout(() => {
+    resizeSettleTimer = null;
+    windowResizeActive = false;
+    try {
+      syncSpout2Config();
+    } catch {
+      /* config disappeared while resizing */
+    }
+  }, 600);
+  resizeSettleTimer.unref?.();
+}
+
+function queueSaveState(bounds) {
+  if (mode !== "window" || preview) return;
+  pendingSavedBounds = bounds;
+  if (saveStateTimer) return;
+  saveStateTimer = setTimeout(() => {
+    saveStateTimer = null;
+    const next = pendingSavedBounds;
+    pendingSavedBounds = null;
+    if (next) saveState(next);
+  }, 300);
+}
+
 // Offscreen rendering: the GTK host owns the visible widget, so the avatar is
 // streamed as raw BGRA frames over a Unix socket. This keeps the avatar inside
 // the chat layout instead of relying on an X11 child window that can overlap
@@ -1630,6 +1825,7 @@ function spout2StartFrames(width, height) {
 
 function spout2StartWindow(xid) {
   if (!xid || xid === "0" || !["window", "embed"].includes(mode)) return false;
+  if (windowResizeActive) return false;
   if (spout2Process && spout2Kind === "window") return true;
   if (!spout2RetryReady()) return false;
   if (!spout2Available()) return false;
@@ -1689,6 +1885,7 @@ function syncSpout2Config() {
     // Frames are fed from the offscreen paint handler.
     return;
   }
+  if (windowResizeActive) return;
   if (avatarXid && avatarXid !== "0") {
     spout2StartWindow(avatarXid);
   }
@@ -1747,9 +1944,11 @@ function handleControlMessage(raw) {
   if (!message || typeof message !== "object") return;
 
   if (message.type === "resize") {
-    const width = Math.max(80, Math.round(Number(message.width) || 0));
-    const height = Math.max(80, Math.round(Number(message.height) || 0));
-    if (width && height) win.setSize(width, height);
+    const width = Math.round(Number(message.width) || 0);
+    const height = Math.round(Number(message.height) || 0);
+    if (width > 0 && height > 0) {
+      scheduleWindowResize(width, height, 80, 80);
+    }
     return;
   }
 
@@ -2074,8 +2273,34 @@ function createWindow() {
   let recoveryAttempts = 0;
   const saved = loadState();
   const work = screen.getPrimaryDisplay().workArea;
-  const width = mode === "window" && !preview ? saved.width || startWidth : startWidth;
-  const height = mode === "window" && !preview ? saved.height || startHeight : startHeight;
+  const maxRestoreWidth = Math.max(240, Math.round(work.width || 4096));
+  const maxRestoreHeight = Math.max(320, Math.round(work.height || 4096));
+  const savedWidth = Number(saved.width);
+  const savedHeight = Number(saved.height);
+  const width =
+    mode === "window" && !preview
+      ? Math.max(
+          240,
+          Math.min(
+            maxRestoreWidth,
+            Number.isFinite(savedWidth) && savedWidth > 0
+              ? Math.round(savedWidth)
+              : startWidth
+          )
+        )
+      : startWidth;
+  const height =
+    mode === "window" && !preview
+      ? Math.max(
+          320,
+          Math.min(
+            maxRestoreHeight,
+            Number.isFinite(savedHeight) && savedHeight > 0
+              ? Math.round(savedHeight)
+              : startHeight
+          )
+        )
+      : startHeight;
   const useSavedPos = mode === "window" && !preview;
   const x = Number.isFinite(startX) && preview
     ? startX
@@ -2103,11 +2328,13 @@ function createWindow() {
     transparent,
     backgroundColor: transparent ? "#00000000" : normalizeBackground(embedBg),
     hasShadow: false,
-    // Transparent windows must not be OS-resizable on Linux: the ARGB visual
-    // and the resize path can conflict and hang/crash the compositor. The
-    // floating avatar still resizes through its own grip via setBounds(),
-    // while framed preview windows keep normal resize behavior.
-    resizable: preview || !transparent,
+    // Only the hidden offscreen renderer keeps OS resize hints. Visible
+    // windows must not be resized directly by the window manager: GStreamer's
+    // ximagesrc (Spout2 output) deadlocks the X server if its captured window
+    // is resized, and the transparent ARGB path can also conflict with the
+    // compositor. The floating avatar resizes through its own grip via
+    // throttled setSize() calls that pause window capture first.
+    resizable: mode === "offscreen",
     // Keep phone-sized windows usable; the viewer lays itself out down to
     // 300 CSS pixels wide and 400 pixels tall without controls leaving view.
     minWidth: preview ? undefined : 240,
@@ -2575,6 +2802,10 @@ function createWindow() {
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     if (recoveryTimer) clearTimeout(recoveryTimer);
     if (stableTimer) clearTimeout(stableTimer);
+    clearPendingWindowResize();
+    if (saveStateTimer) clearTimeout(saveStateTimer);
+    saveStateTimer = null;
+    pendingSavedBounds = null;
     if (frameSocket) {
       try {
         frameSocket.destroy();
@@ -2588,11 +2819,25 @@ function createWindow() {
   });
 
   win.on("moved", () => {
-    if (mode === "window" && !preview && win && !win.isDestroyed()) saveState(win.getBounds());
+    if (mode === "window" && !preview && win && !win.isDestroyed()) {
+      queueSaveState(win.getBounds());
+    }
   });
-  win.on("resized", () => {
-    if (mode === "window" && !preview && win && !win.isDestroyed()) saveState(win.getBounds());
-  });
+  const onWindowResize = () => {
+    if (
+      (mode === "window" || mode === "embed") &&
+      (windowResizeActive || (spout2Process && spout2Kind === "window"))
+    ) {
+      pauseSpout2ForWindowResize();
+    }
+    if (mode === "window" && !preview && win && !win.isDestroyed()) {
+      queueSaveState(win.getBounds());
+    }
+  };
+  win.on("resized", onWindowResize);
+  // Linux emits resize/resized differently; listen to both so the capture is
+  // stopped and geometry is persisted on either path.
+  win.on("resize", onWindowResize);
 }
 
 function runAistack(args, timeout = 90000) {
@@ -5756,21 +6001,7 @@ ipcMain.on("avatar:set-chat-hidden", (_event, hidden) => {
 });
 
 ipcMain.on("avatar:resize", (_event, width, height) => {
-  if (!win || win.isDestroyed()) return;
-  const w = Number(width);
-  const h = Number(height);
-  if (!Number.isFinite(w) || !Number.isFinite(h)) return;
-  try {
-    const bounds = win.getBounds();
-    win.setBounds({
-      x: bounds.x,
-      y: bounds.y,
-      width: Math.max(160, Math.round(w)),
-      height: Math.max(200, Math.round(h)),
-    });
-  } catch {
-    /* window is closing */
-  }
+  scheduleWindowResize(width, height, 160, 200);
 });
 
 ipcMain.on("avatar:close", () => {

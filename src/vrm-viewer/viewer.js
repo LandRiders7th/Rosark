@@ -1012,6 +1012,8 @@ const boneBase = new Map();
 const bonePositionBase = new Map();
 const clock = new THREE.Clock();
 
+let rendererResizeTimer = null;
+
 function resizeRenderer() {
   const width = Math.max(1, window.innerWidth);
   const height = Math.max(1, window.innerHeight);
@@ -1021,6 +1023,18 @@ function resizeRenderer() {
   // Resizing clears the WebGL buffer; never let the idle throttle delay the
   // first redraw of the new size.
   lastRenderTime = 0;
+}
+
+// Reallocating the WebGL drawing buffer on every window-resize event during a
+// live corner drag can exhaust GPU memory and stall the display driver. The
+// canvas is CSS-sized to the viewport, so it stretches for the few ms of the
+// drag; only rebuild the buffer once the size has settled.
+function scheduleRendererResize(delay = 160) {
+  if (rendererResizeTimer) clearTimeout(rendererResizeTimer);
+  rendererResizeTimer = setTimeout(() => {
+    rendererResizeTimer = null;
+    resizeRenderer();
+  }, delay);
 }
 
 function frameModel() {
@@ -5823,6 +5837,31 @@ for (const element of [chatform, chatinput]) {
 }
 
 let resizeStart = null;
+let pendingResizeFrame = 0;
+let pendingResizeSize = null;
+
+function queueAvatarResize(width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height)) return;
+  pendingResizeSize = { width, height };
+  if (pendingResizeFrame) return;
+  pendingResizeFrame = requestAnimationFrame(() => {
+    pendingResizeFrame = 0;
+    const next = pendingResizeSize;
+    pendingResizeSize = null;
+    if (next) window.avatarAPI?.resize(next.width, next.height);
+  });
+}
+
+function flushAvatarResize() {
+  if (pendingResizeFrame) {
+    cancelAnimationFrame(pendingResizeFrame);
+    pendingResizeFrame = 0;
+  }
+  const next = pendingResizeSize;
+  pendingResizeSize = null;
+  if (next) window.avatarAPI?.resize(next.width, next.height);
+}
+
 grip?.addEventListener("pointerdown", (event) => {
   resizeStart = {
     x: event.screenX,
@@ -5837,20 +5876,30 @@ grip?.addEventListener("pointermove", (event) => {
   if (!resizeStart) return;
   const width = resizeStart.w + (event.screenX - resizeStart.x);
   const height = resizeStart.h + (event.screenY - resizeStart.y);
-  window.avatarAPI?.resize(width, height);
+  queueAvatarResize(width, height);
 });
 
-grip?.addEventListener("pointerup", (event) => {
+function endGripResize(event) {
+  if (!resizeStart) return;
   resizeStart = null;
+  flushAvatarResize();
   try {
     grip.releasePointerCapture(event.pointerId);
   } catch {
     /* ignore */
   }
+}
+
+grip?.addEventListener("pointerup", endGripResize);
+grip?.addEventListener("pointercancel", endGripResize);
+grip?.addEventListener("lostpointercapture", () => {
+  if (!resizeStart) return;
+  resizeStart = null;
+  flushAvatarResize();
 });
 
 window.addEventListener("resize", () => {
-  resizeRenderer();
+  scheduleRendererResize();
   syncChatInputPlaceholder();
   applySavedChatHeight();
 });
@@ -5875,6 +5924,10 @@ animate();
 
 // Cleanup intervals, timers and GPU resources on page unload
 window.addEventListener("beforeunload", () => {
+  if (rendererResizeTimer) {
+    clearTimeout(rendererResizeTimer);
+    rendererResizeTimer = null;
+  }
   if (chatboxVisibilityTimer) clearInterval(chatboxVisibilityTimer);
   if (refreshChatHistoryTimer) clearInterval(refreshChatHistoryTimer);
   if (directionFallbackTimer) clearTimeout(directionFallbackTimer);
