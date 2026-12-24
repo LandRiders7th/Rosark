@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1021" height="1021" viewBox="0 0 1021 1021">
   <title>Rosark</title>
-  <!-- Five shard petals in the reference rose arrangement; all adjacent petal gaps are 21px wide. -->
+  <!-- Five shard petals in the reference rose arrangement; adjacent petal gaps are 21px and inner #ffc0cb facets sit 7px inside the #613232 petals. -->
   <polygon points="1.00,723.53 286.86,723.53 370.52,975.50" fill="#613232"/>
-  <polygon points="280.41,742.61 219.89,852.03 345.19,941.37" fill="#ff8e8e"/>
+  <polygon points="23.69,730.53 281.81,730.53 357.35,958.05" fill="#ffc0cb"/>
   <polygon points="747.80,731.51 1020.00,731.51 699.30,989.24" fill="#613232"/>
-  <polygon points="757.27,741.54 997.87,741.54 824.10,864.89" fill="#ff8e8e"/>
+  <polygon points="753.61,738.51 1000.12,738.51 709.68,971.92" fill="#ffc0cb"/>
   <polygon points="136.17,203.01 407.42,1020.00 692.59,1020.00" fill="#613232"/>
-  <polygon points="193.85,316.53 408.23,637.86 417.96,988.58" fill="#ff8e8e"/>
+  <polygon points="158.62,248.40 412.47,1013.00 679.35,1013.00" fill="#ffc0cb"/>
   <polygon points="824.53,210.22 495.51,693.32 682.07,967.25" fill="#613232"/>
-  <polygon points="808.13,258.32 747.66,561.49 518.06,693.59" fill="#ff8e8e"/>
+  <polygon points="811.45,241.85 503.98,693.32 678.32,949.31" fill="#ffc0cb"/>
   <polygon points="482.81,1.00 609.52,488.61 482.81,674.67 356.10,488.61" fill="#613232"/>
-  <polygon points="482.81,79.06 482.81,643.72 375.59,492.67" fill="#ff8e8e"/>
+  <polygon points="482.81,28.83 601.95,487.30 482.81,662.23 363.67,487.30" fill="#ffc0cb"/>
 </svg>
