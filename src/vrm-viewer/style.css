@@ -312,6 +312,49 @@ body.window-mode.composer-hover:not(.composer-visible) .chattools button {
   display: none;
 }
 
+/* In-chat empty state: the brand logo with "It Starts Here" sits above the
+   chat box until the first message is sent. Only the in-chat stage shows it;
+   the separate desktop avatar window keeps a clean transcript area. */
+.chat-empty {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 44%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 0 20px;
+  pointer-events: none;
+  z-index: 4;
+  transition: opacity 160ms ease;
+}
+
+.chat-empty[hidden] {
+  display: none;
+}
+
+.chat-empty-logo {
+  width: 104px;
+  height: 104px;
+  opacity: 0.92;
+  filter: drop-shadow(0 4px 14px rgba(0, 0, 0, 0.35));
+}
+
+.chat-empty-text {
+  color: var(--chat-fg, #f2f2f2);
+  font-family: var(--chat-font-family);
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+body.window-mode .chat-empty {
+  display: none !important;
+}
+
 :root {
   --bubble-user: rgba(53, 132, 228, 0.60);
   --bubble-user-fg: #f2f2f2;

@@ -4256,6 +4256,7 @@ const chatgrip = document.getElementById("chatgrip");
 const chatHide = document.getElementById("chathide");
 const chatExpand = document.getElementById("chatexpand");
 const chatClear = document.getElementById("chatclear");
+const chatEmpty = document.getElementById("chatempty");
 document.addEventListener("visibilitychange", () => notifyChatboxVisibility());
 chatbar?.addEventListener("transitionend", () => notifyChatboxVisibility());
 notifyChatboxVisibility(true);
@@ -5416,6 +5417,7 @@ function appendChatMessage(
   }
   chatlog.appendChild(bubble);
   chatlog.scrollTop = chatlog.scrollHeight;
+  updateChatEmptyState();
   return bubble;
 }
 
@@ -5506,6 +5508,16 @@ function clearChatlog() {
     if (child.id === "chatgrip") continue;
     child.remove();
   }
+  updateChatEmptyState();
+}
+
+function updateChatEmptyState() {
+  if (!chatEmpty) return;
+  const inChat = MODE === "embed" || MODE === "offscreen";
+  const hasMessages = Boolean(
+    chatlog && chatlog.querySelector(".chatmsg, .chatthinking")
+  );
+  chatEmpty.hidden = !(inChat && !chatHidden && !hasMessages);
 }
 
 async function clearChatConversation() {
@@ -5555,6 +5567,7 @@ async function refreshChatHistory() {
       chatHistory.length = 0;
     }
     chatInitialized = true;
+    updateChatEmptyState();
     return;
   }
   // If another surface (the GTK chat) rewound the shared transcript, rebuild
@@ -5666,6 +5679,7 @@ async function refreshChatHistory() {
     }
   }
   chatInitialized = true;
+  updateChatEmptyState();
 }
 
 chatform?.addEventListener("submit", async (event) => {
@@ -5937,6 +5951,7 @@ window.avatarAPI?.onAvatarNote?.((message) => {
   chatlog.scrollTop = chatlog.scrollHeight;
 });
 refreshChatHistory();
+updateChatEmptyState();
 const refreshChatHistoryTimer = setInterval(refreshChatHistory, 1500);
 resizeRenderer();
 updateCamera();

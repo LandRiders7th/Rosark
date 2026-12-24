@@ -1325,6 +1325,8 @@ APPEARANCE_PROFILE_KEYS = (
     "mic_meter_transparency",
     "hold_line_custom_color",
     "hold_line_color",
+    "show_tokens_in_voice_button",
+    "chat_composer_hover",
     "vrm_lighting_adaptive",
     "vrm_lights",
     "vrm_active_light",
@@ -16076,6 +16078,7 @@ class MainWindow(Adw.ApplicationWindow):
         prefs.add(self.autostart_switch)
 
         self.theme_group = Adw.PreferencesGroup(title="Appearance")
+        self._appearance_rows = []
         self.theme_row = Adw.ActionRow()
         self.theme_row.set_title("Theme")
         self.theme_row.set_subtitle("System, Light, Dark or Custom")
@@ -16084,6 +16087,16 @@ class MainWindow(Adw.ApplicationWindow):
         self.theme_btn.connect("clicked", lambda *_: self.show_theme())
         self.theme_row.add_suffix(self.theme_btn)
         self.theme_group.add(self.theme_row)
+
+        self.theme_library_row = Adw.ActionRow()
+        self.theme_library_row.set_title("Theme library")
+        self.theme_library_row.set_subtitle(self._appearance_profiles_summary())
+        theme_library_btn = Gtk.Button(label="Manage…")
+        theme_library_btn.add_css_class("flat")
+        theme_library_btn.set_valign(Gtk.Align.CENTER)
+        theme_library_btn.connect("clicked", lambda *_: self.show_theme_library())
+        self.theme_library_row.add_suffix(theme_library_btn)
+        self.theme_group.add(self.theme_library_row)
 
         self.app_background_row = Adw.ActionRow()
         self.app_background_row.set_title("Background image")
@@ -16097,7 +16110,7 @@ class MainWindow(Adw.ApplicationWindow):
         bg_clear.connect("clicked", lambda *_: self._clear_app_background())
         self.app_background_row.add_suffix(bg_choose)
         self.app_background_row.add_suffix(bg_clear)
-        self.theme_group.add(self.app_background_row)
+        self._appearance_rows.append(self.app_background_row)
 
         self.app_background_fit_row = SettingsSelectRow()
         self.app_background_fit_row.set_title("Background fit")
@@ -16115,7 +16128,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app_background_fit_row.connect(
             "notify::selected", self._on_app_background_fit
         )
-        self.theme_group.add(self.app_background_fit_row)
+        self._appearance_rows.append(self.app_background_fit_row)
 
         self.app_background_duration_row = Adw.SpinRow.new_with_range(1, 3600, 1)
         self.app_background_duration_row.set_title("Background duration")
@@ -16130,7 +16143,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app_background_duration_row.connect(
             "notify::value", self._on_app_background_duration
         )
-        self.theme_group.add(self.app_background_duration_row)
+        self._appearance_rows.append(self.app_background_duration_row)
 
         self.app_frame_enabled_row = Adw.SwitchRow()
         self.app_frame_enabled_row.set_title("Image frames")
@@ -16143,7 +16156,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app_frame_enabled_row.connect(
             "notify::active", self._on_app_frame_enabled
         )
-        self.theme_group.add(self.app_frame_enabled_row)
+        self._appearance_rows.append(self.app_frame_enabled_row)
 
         self.app_frame_expander = Adw.ExpanderRow()
         self.app_frame_expander.set_title("Image frame options")
@@ -16155,7 +16168,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.app_frame_expander.set_visible(
             bool(self.cfg.get("app_frame_enabled", False))
         )
-        self.theme_group.add(self.app_frame_expander)
+        self._appearance_rows.append(self.app_frame_expander)
 
         self.app_frame_row = Adw.ActionRow()
         self.app_frame_row.set_title("Frame image")
@@ -16212,7 +16225,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.window_corners_row.connect(
             "notify::active", self._on_window_round_corners
         )
-        self.theme_group.add(self.window_corners_row)
+        self._appearance_rows.append(self.window_corners_row)
         # Backwards-compatible attribute names used by appearance helpers.
         self.app_frame_corners_row = self.window_corners_row
 
@@ -16230,7 +16243,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.window_radius_row.connect(
             "notify::value", self._on_window_corner_radius
         )
-        self.theme_group.add(self.window_radius_row)
+        self._appearance_rows.append(self.window_radius_row)
         self.app_frame_radius_row = self.window_radius_row
 
         self.front_layers_expander = Adw.ExpanderRow()
@@ -16250,29 +16263,9 @@ class MainWindow(Adw.ApplicationWindow):
             "clicked", lambda *_: self._add_front_frame_layers()
         )
         self.front_layers_expander.add_suffix(front_add_btn)
-        self.theme_group.add(self.front_layers_expander)
+        self._appearance_rows.append(self.front_layers_expander)
         self._front_layer_rows = []
         self._refresh_front_layer_rows()
-
-        self.appearance_profiles_expander = Adw.ExpanderRow()
-        self.appearance_profiles_expander.set_title("Profile themes")
-        self.appearance_profiles_expander.set_subtitle(
-            "Saved appearance themes with tags the model can choose for roleplay scenes"
-        )
-        self.appearance_profiles_expander.set_expanded(False)
-        profile_add_btn = Gtk.Button(label="Add current")
-        profile_add_btn.add_css_class("flat")
-        profile_add_btn.set_valign(Gtk.Align.CENTER)
-        profile_add_btn.set_tooltip_text(
-            "Save the current appearance as a reusable profile theme with tags"
-        )
-        profile_add_btn.connect(
-            "clicked", lambda *_: self._add_appearance_profile()
-        )
-        self.appearance_profiles_expander.add_suffix(profile_add_btn)
-        self.theme_group.add(self.appearance_profiles_expander)
-        self._appearance_profile_rows = []
-        self._refresh_appearance_profile_rows()
         self._refresh_appearance_frame_rows()
 
         self.hold_line_custom_row = Adw.SwitchRow()
@@ -16286,7 +16279,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.hold_line_custom_row.connect(
             "notify::active", self._on_hold_line_color_switch
         )
-        self.theme_group.add(self.hold_line_custom_row)
+        self._appearance_rows.append(self.hold_line_custom_row)
         self.hold_line_color_row = self._color_setting_row(
             "Hold-line color",
             "Color used for the avatar resize and conversation lines when custom "
@@ -16297,7 +16290,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.hold_line_color_row.set_visible(
             bool(self.cfg.get("hold_line_custom_color", False))
         )
-        self.theme_group.add(self.hold_line_color_row)
+        self._appearance_rows.append(self.hold_line_color_row)
 
         tune = Adw.PreferencesGroup(
             title="Model tuning",
@@ -16835,7 +16828,7 @@ class MainWindow(Adw.ApplicationWindow):
             accent_hex(self.cfg.get("accent")),
             alpha_key="chat_bubble_user_alpha",
         )
-        self.theme_group.add(self.bubble_user_row)
+        self._appearance_rows.append(self.bubble_user_row)
 
         self.bubble_assistant_row = self._color_setting_row(
             "Model message bubble",
@@ -16845,7 +16838,7 @@ class MainWindow(Adw.ApplicationWindow):
             alpha_key="chat_bubble_assistant_alpha",
             alpha_default=30,
         )
-        self.theme_group.add(self.bubble_assistant_row)
+        self._appearance_rows.append(self.bubble_assistant_row)
 
         self.flash_match_row = Adw.SwitchRow()
         self.flash_match_row.set_title("Match flash icon to bubble color")
@@ -16859,7 +16852,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.flash_match_row.connect(
             "notify::active", self._on_flash_match_switch
         )
-        self.theme_group.add(self.flash_match_row)
+        self._appearance_rows.append(self.flash_match_row)
 
         self.bubble_thinking_row = self._color_setting_row(
             "Model thinking bubble",
@@ -16869,7 +16862,7 @@ class MainWindow(Adw.ApplicationWindow):
             alpha_key="chat_bubble_thinking_alpha",
             alpha_default=30,
         )
-        self.theme_group.add(self.bubble_thinking_row)
+        self._appearance_rows.append(self.bubble_thinking_row)
 
         self.chatbox_color_row = self._color_setting_row(
             "Chat box color",
@@ -16879,7 +16872,7 @@ class MainWindow(Adw.ApplicationWindow):
             alpha_key="chatbox_color_alpha",
             alpha_default=100,
         )
-        self.theme_group.add(self.chatbox_color_row)
+        self._appearance_rows.append(self.chatbox_color_row)
 
         self.chatbox_round_row = Adw.SwitchRow()
         self.chatbox_round_row.set_title("Rounded chat box corners")
@@ -16892,7 +16885,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.chatbox_round_row.connect(
             "notify::active", self._on_chatbox_round_switch
         )
-        self.theme_group.add(self.chatbox_round_row)
+        self._appearance_rows.append(self.chatbox_round_row)
 
         self.text_color_row = self._color_setting_row(
             "Message text",
@@ -16900,7 +16893,7 @@ class MainWindow(Adw.ApplicationWindow):
             "chat_text_color",
             "#f2f2f2",
         )
-        self.theme_group.add(self.text_color_row)
+        self._appearance_rows.append(self.text_color_row)
 
         self.text_size_row = Adw.SpinRow.new_with_range(9, 40, 1)
         self.text_size_row.set_title("Text size")
@@ -16911,21 +16904,21 @@ class MainWindow(Adw.ApplicationWindow):
             current_size = 14
         self.text_size_row.set_value(max(9, min(40, current_size)))
         self.text_size_row.connect("notify::value", self._on_text_size_changed)
-        self.theme_group.add(self.text_size_row)
+        self._appearance_rows.append(self.text_size_row)
 
         self.font_user_row = self._font_setting_row(
             "Your message font",
             "Installed font used for the messages you send",
             "chat_font_user",
         )
-        self.theme_group.add(self.font_user_row)
+        self._appearance_rows.append(self.font_user_row)
 
         self.font_assistant_row = self._font_setting_row(
             "Model message font",
             "Installed font used for the model's replies",
             "chat_font_assistant",
         )
-        self.theme_group.add(self.font_assistant_row)
+        self._appearance_rows.append(self.font_assistant_row)
 
         # Desktop reply bubble settings (appearance)
         bubble_enabled, bubble_position, bubble_delay, bubble_words, bubble_color, bubble_font_size = desktop_bubble_config(
@@ -16941,7 +16934,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.desktop_bubble_row.connect(
             "notify::active", self._on_desktop_bubble_switch
         )
-        self.theme_group.add(self.desktop_bubble_row)
+        self._appearance_rows.append(self.desktop_bubble_row)
 
         self.desktop_bubble_position_row = SettingsSelectRow()
         self.desktop_bubble_position_row.set_title("Desktop bubble position")
@@ -16957,7 +16950,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.desktop_bubble_position_row.connect(
             "notify::selected", self._on_desktop_bubble_position
         )
-        self.theme_group.add(self.desktop_bubble_position_row)
+        self._appearance_rows.append(self.desktop_bubble_position_row)
 
         self.desktop_bubble_delay_row = Adw.SpinRow.new_with_range(0, 300, 1)
         self.desktop_bubble_delay_row.set_title("Desktop bubble hide delay")
@@ -16968,7 +16961,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.desktop_bubble_delay_row.connect(
             "notify::value", self._on_desktop_bubble_delay
         )
-        self.theme_group.add(self.desktop_bubble_delay_row)
+        self._appearance_rows.append(self.desktop_bubble_delay_row)
 
         self.desktop_bubble_words_row = Adw.SpinRow.new_with_range(1, 50, 1)
         self.desktop_bubble_words_row.set_title("Desktop bubble words per segment")
@@ -16980,7 +16973,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.desktop_bubble_words_row.connect(
             "notify::value", self._on_desktop_bubble_words
         )
-        self.theme_group.add(self.desktop_bubble_words_row)
+        self._appearance_rows.append(self.desktop_bubble_words_row)
 
         self.desktop_bubble_color_row = self._color_setting_row(
             "Desktop bubble color",
@@ -16989,7 +16982,7 @@ class MainWindow(Adw.ApplicationWindow):
             "#3584e4",
             alpha_key=None,
         )
-        self.theme_group.add(self.desktop_bubble_color_row)
+        self._appearance_rows.append(self.desktop_bubble_color_row)
 
         self.desktop_bubble_font_row = Adw.SpinRow.new_with_range(8, 32, 1)
         self.desktop_bubble_font_row.set_title("Desktop bubble font size")
@@ -17000,7 +16993,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.desktop_bubble_font_row.connect(
             "notify::value", self._on_desktop_bubble_font
         )
-        self.theme_group.add(self.desktop_bubble_font_row)
+        self._appearance_rows.append(self.desktop_bubble_font_row)
 
         self.show_thinking_row = Adw.SwitchRow()
         self.show_thinking_row.set_title("Show model thinking")
@@ -17125,19 +17118,6 @@ class MainWindow(Adw.ApplicationWindow):
         )
         chat_group.add(self.webcam_device_row)
 
-        self.hide_model_name_row = Adw.SwitchRow()
-        self.hide_model_name_row.set_title("Hide loaded model name")
-        self.hide_model_name_row.set_subtitle(
-            "Keep model selection working without showing its name above replies"
-        )
-        self.hide_model_name_row.set_active(
-            bool(self.cfg.get("hide_model_name"))
-        )
-        self.hide_model_name_row.connect(
-            "notify::active", self._on_hide_model_name_switch
-        )
-        chat_group.add(self.hide_model_name_row)
-
         self.tts_row = Adw.SwitchRow()
         self.tts_row.set_title("Speak Chat replies")
         self.tts_row.set_subtitle(
@@ -17191,7 +17171,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.voice_tokens_row.connect(
             "notify::active", self._on_voice_tokens_switch
         )
-        chat_group.add(self.voice_tokens_row)
+        self._appearance_rows.append(self.voice_tokens_row)
 
         self.mic_meter_row = self._color_setting_row(
             "Voice meter color",
@@ -17205,7 +17185,7 @@ class MainWindow(Adw.ApplicationWindow):
             opacity_key="mic_meter_transparency",
             opacity_label="Transparency",
         )
-        self.theme_group.add(self.mic_meter_row)
+        self._appearance_rows.append(self.mic_meter_row)
         self.progress_color_row = self._color_setting_row(
             "Progress bar and ring color",
             "Color of the loading/generation progress bar and the voice meter progress ring",
@@ -17214,7 +17194,7 @@ class MainWindow(Adw.ApplicationWindow):
             opacity_key="progress_transparency",
             opacity_label="Transparency",
         )
-        self.theme_group.add(self.progress_color_row)
+        self._appearance_rows.append(self.progress_color_row)
 
         self.composer_hover_row = Adw.SwitchRow()
         self.composer_hover_row.set_title("Show chat box on hover")
@@ -17227,7 +17207,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.composer_hover_row.connect(
             "notify::active", self._on_composer_hover_switch
         )
-        chat_group.add(self.composer_hover_row)
+        self._appearance_rows.append(self.composer_hover_row)
 
         self.wake_chat_row = Adw.SwitchRow()
         self.wake_chat_row.set_title("Wake word for Chat")
@@ -18348,12 +18328,6 @@ class MainWindow(Adw.ApplicationWindow):
         if 0 <= index < len(devices):
             self.cfg["webcam_device"] = devices[index][1]
             save_config(self.cfg)
-
-    def _on_hide_model_name_switch(self, row, _pspec):
-        if self._guard:
-            return
-        self.cfg["hide_model_name"] = bool(row.get_active())
-        save_config(self.cfg)
 
     def _on_chatbox_round_switch(self, row, _pspec):
         if self._guard:
@@ -22500,66 +22474,430 @@ class MainWindow(Adw.ApplicationWindow):
         return text + " · model can choose them for scenes and themes"
 
     def _refresh_appearance_profile_rows(self):
-        expander = getattr(self, "appearance_profiles_expander", None)
-        if expander is None:
-            return
-        for row in list(getattr(self, "_appearance_profile_rows", [])):
-            try:
-                expander.remove(row)
-            except (AttributeError, TypeError):
-                pass
-        self._appearance_profile_rows = []
+        row = getattr(self, "theme_library_row", None)
+        if row is not None:
+            row.set_subtitle(self._appearance_profiles_summary())
+        self._refresh_theme_library_rows()
+
+    def _theme_library_selected_id(self):
+        return str(getattr(self, "_theme_library_selected", "") or "")
+
+    @staticmethod
+    def _int_rgb(value):
+        value = int(value or 0)
+        return (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF
+
+    @staticmethod
+    def _hex_rgba(value, alpha=100):
+        value = str(value or "").strip()
+        if len(value) != 7 or value[0] != "#":
+            value = "#8a8a8a"
+        try:
+            r = int(value[1:3], 16)
+            g = int(value[3:5], 16)
+            b = int(value[5:7], 16)
+        except ValueError:
+            r = g = b = 0x8A
+        try:
+            a = max(0.0, min(1.0, float(alpha) / 100.0))
+        except (TypeError, ValueError):
+            a = 1.0
+        return r / 255.0, g / 255.0, b / 255.0, a
+
+    def _appearance_preview_colors(self, settings):
+        settings = settings or {}
+        theme = str(settings.get("theme") or "system")
+        accent = accent_hex(settings.get("accent"))
+        try:
+            accent_int = int(accent.lstrip("#"), 16)
+        except ValueError:
+            accent_int = DARK_COLORS["accent"]
+        if theme == "light":
+            _dark, colors = False, dict(LIGHT_COLORS)
+        elif theme == "dark":
+            _dark, colors = True, dict(DARK_COLORS)
+        elif theme == "custom":
+            _dark = bool(settings.get("custom_dark", True))
+            colors = custom_palette(accent, _dark)
+        else:
+            _dark, colors = True, dict(DARK_COLORS)
+        if theme != "custom":
+            colors["accent"] = accent_int
+        return _dark, colors
+
+    def _theme_preview_snapshot(self):
         profiles = normalize_appearance_profiles(self.cfg)
+        selected = self._theme_library_selected_id()
+        profile = next(
+            (p for p in profiles if p.get("id") == selected), None
+        )
+        if profile is not None:
+            return dict(profile.get("settings") or {})
+        return snapshot_appearance_settings(self.cfg)
+
+    def _draw_theme_preview(self, _area, cr, width, height):
+        snap = self._theme_preview_snapshot()
+        _dark, colors = self._appearance_preview_colors(snap)
+        bg = self._int_rgb(colors.get("bg", 0x000000))
+        fg = self._int_rgb(colors.get("fg", 0xF2F2F2))
+        accent = self._int_rgb(colors.get("accent", 0x3584E4))
+        cr.set_source_rgb(*(c / 255.0 for c in bg))
+        cr.paint()
+        cr.set_source_rgb(*(c / 255.0 for c in accent))
+        cr.rectangle(0, 0, width, max(6.0, height * 0.05))
+        cr.fill()
+
+        def rounded(x, y, w, h, r):
+            r = min(r, w / 2.0, h / 2.0)
+            cr.new_sub_path()
+            cr.arc(x + w - r, y + r, r, -1.57079632679, 0)
+            cr.arc(x + w - r, y + h - r, r, 0, 1.57079632679)
+            cr.arc(x + r, y + h - r, r, 1.57079632679, 3.14159265359)
+            cr.arc(x + r, y + r, r, 3.14159265359, 4.71238898038)
+            cr.close_path()
+
+        user = self._hex_rgba(
+            snap.get("chat_bubble_user"), snap.get("chat_bubble_user_alpha", 60)
+        )
+        assistant = self._hex_rgba(
+            snap.get("chat_bubble_assistant"),
+            snap.get("chat_bubble_assistant_alpha", 30),
+        )
+        box = self._hex_rgba(
+            snap.get("chatbox_color"), snap.get("chatbox_color_alpha", 100)
+        )
+        bubble_h = max(22.0, height * 0.12)
+        top = height * 0.16
+        gap = 10.0
+        margin = width * 0.06
+
+        cr.set_source_rgba(*assistant)
+        rounded(margin, top, width * 0.58, bubble_h, 10)
+        cr.fill()
+        cr.set_source_rgba(*user)
+        rounded(width - margin - width * 0.40, top + bubble_h + gap, width * 0.40, bubble_h, 10)
+        cr.fill()
+        cr.set_source_rgba(*box)
+        rounded(margin, height * 0.72, width - 2 * margin, height * 0.14, 10)
+        cr.fill()
+
+        cr.select_font_face("Cantarell", 0, 0)
+        cr.set_font_size(max(11.0, height * 0.035))
+        cr.set_source_rgb(*(c / 255.0 for c in fg))
+        cr.move_to(margin + 12, top + bubble_h / 2 + 4)
+        cr.show_text("It Starts Here")
+        cr.move_to(width - margin - width * 0.40 + 12, top + bubble_h + gap + bubble_h / 2 + 4)
+        cr.show_text("You")
+        muted = self._int_rgb(colors.get("muted", 0x9A9A9A))
+        cr.set_source_rgb(*(c / 255.0 for c in muted))
+        cr.move_to(margin + 12, height * 0.72 + height * 0.14 / 2 + 4)
+        cr.show_text("Ask anything…")
+
+    def _build_theme_preview_pane(self):
+        pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        pane.add_css_class("library-preview")
+        pane.set_size_request(320, -1)
+        pane.set_vexpand(True)
+        heading = Gtk.Label(label="Theme preview")
+        heading.add_css_class("heading")
+        heading.set_xalign(0)
+        draw = Gtk.DrawingArea()
+        draw.set_hexpand(True)
+        draw.set_vexpand(True)
+        draw.set_size_request(max(120, 320 - 30), 380)
+        draw.set_draw_func(self._draw_theme_preview)
+        frame = Gtk.Frame()
+        frame.add_css_class("card")
+        frame.set_vexpand(True)
+        frame.set_child(draw)
+        pane.append(heading)
+        pane.append(frame)
+        return {"pane": pane, "picture": None, "draw": draw}
+
+    def show_theme_library(self):
+        if getattr(self, "theme_library_win", None) is not None:
+            self.theme_library_win.present()
+            self._refresh_theme_library_rows()
+            return
+        win = Adw.Window()
+        win.set_title("Theme library")
+        win.set_transient_for(self)
+        win.set_modal(True)
+        self._prepare_utility_window(win, 1060, 800)
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        add_btn = self._icon_label_button(
+            "list-add-symbolic", "Add current",
+            "Save the current appearance as a theme"
+        )
+        add_btn.add_css_class("flat")
+        add_btn.connect("clicked", lambda *_: self._add_appearance_profile())
+        header.pack_start(add_btn)
+        edit_btn = self._icon_label_button(
+            "document-edit-symbolic", "Edit appearance…",
+            "Edit the current appearance options"
+        )
+        edit_btn.add_css_class("flat")
+        edit_btn.connect("clicked", lambda *_: self.show_appearance_editor(None))
+        header.pack_start(edit_btn)
+        self._fit_header_action_buttons(win, [add_btn, edit_btn], breakpoint=520)
+        toolbar.add_top_bar(header)
+        page = Adw.PreferencesPage()
+        page.set_hexpand(True)
+        page.set_vexpand(True)
+        content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        content.append(page)
+        preview = self._build_theme_preview_pane()
+        content.append(preview["pane"])
+        self._theme_search = Gtk.SearchEntry()
+        self._theme_search.set_placeholder_text(
+            "Search themes by name, tag or description…"
+        )
+        self._theme_search.connect(
+            "search-changed", lambda *_a: self._refresh_theme_library_rows()
+        )
+        search_group = Adw.PreferencesGroup()
+        search_group.add(self._theme_search)
+        page.add(search_group)
+        hint = Adw.ActionRow()
+        hint.set_title("Library")
+        hint.set_subtitle(self._appearance_profiles_summary())
+        hint_group = Adw.PreferencesGroup()
+        hint_group.add(hint)
+        self._theme_library_hint = hint
+        self._theme_library_hint_group = hint_group
+        page.add(hint_group)
+        self.theme_library_group = Adw.PreferencesGroup(
+            title="Themes",
+            description=(
+                "Select a row to preview it. Apply loads a theme now; "
+                "Edit changes its appearance options"
+            ),
+        )
+        page.add(self.theme_library_group)
+        toolbar.set_content(content)
+        win.set_content(toolbar)
+        self.theme_library_win = win
+        self._theme_library_preview = preview
+        self._theme_library_rows = []
+        self._theme_library_selected = ""
+        self._bind_library_layout(win, content, preview, 320)
+        win.connect("close-request", lambda *_a: self._close_theme_library())
+        self._refresh_theme_library_rows()
+        win.present()
+
+    def _close_theme_library(self):
+        self.theme_library_win = None
+        self.theme_library_group = None
+        self._theme_library_rows = []
+        self._theme_library_preview = None
+        self._theme_library_hint = None
+        self._theme_library_hint_group = None
+        self._theme_search = None
+        self._theme_library_selected = ""
+        return False
+
+    def _theme_profile_matches(self, profile, query):
+        haystack = " ".join(
+            [
+                str(profile.get("label") or ""),
+                str(profile.get("tags") or ""),
+                str(profile.get("description") or ""),
+            ]
+        ).lower()
+        return all(word in haystack for word in query.lower().split())
+
+    def _theme_library_row(self, profile):
+        row = Adw.ActionRow()
+        label = str(profile.get("label") or "Theme")
+        is_active = str(self.cfg.get("appearance_active_profile") or "") == str(
+            profile.get("id") or ""
+        )
+        if is_active:
+            label += "  ·  active"
+        row.set_title(label)
+        parts = []
+        if profile.get("tags"):
+            parts.append("Tags: " + str(profile.get("tags")))
+        if profile.get("description"):
+            parts.append(str(profile.get("description")))
+        if not parts:
+            parts.append("No tags — the model can still match by label")
+        row.set_subtitle(" · ".join(parts)[:240])
+        row.set_activatable(True)
+        row.connect(
+            "activated", lambda _r, p=profile: self._select_theme_profile(p)
+        )
+        apply_btn = Gtk.Button(label="Active" if is_active else "Apply")
+        apply_btn.add_css_class("flat")
+        apply_btn.set_valign(Gtk.Align.CENTER)
+        if is_active:
+            apply_btn.add_css_class("suggested-action")
+            apply_btn.set_sensitive(False)
+        else:
+            apply_btn.connect(
+                "clicked",
+                lambda _b, pid=profile.get("id"): self._apply_appearance_profile(
+                    pid, announce=True
+                ),
+            )
+        edit_btn = Gtk.Button(icon_name="document-edit-symbolic")
+        edit_btn.add_css_class("flat")
+        edit_btn.set_valign(Gtk.Align.CENTER)
+        edit_btn.set_tooltip_text("Edit this theme's appearance options")
+        edit_btn.connect(
+            "clicked",
+            lambda _b, pid=profile.get("id"): self._edit_appearance_profile(pid),
+        )
+        remove_btn = Gtk.Button.new_from_icon_name("user-trash-symbolic")
+        remove_btn.add_css_class("flat")
+        remove_btn.set_valign(Gtk.Align.CENTER)
+        remove_btn.set_tooltip_text("Remove this theme")
+        remove_btn.connect(
+            "clicked",
+            lambda _b, pid=profile.get("id"): self._remove_appearance_profile(pid),
+        )
+        row.add_suffix(apply_btn)
+        row.add_suffix(edit_btn)
+        row.add_suffix(remove_btn)
+        return row
+
+    def _refresh_theme_library_rows(self):
+        group = getattr(self, "theme_library_group", None)
+        if group is None:
+            return
+        for row in list(getattr(self, "_theme_library_rows", [])):
+            try:
+                group.remove(row)
+            except Exception:  # noqa: BLE001
+                pass
+        self._theme_library_rows = []
+        profiles = normalize_appearance_profiles(self.cfg)
+        search = getattr(self, "_theme_search", None)
+        query = search.get_text().strip() if search is not None else ""
+        if query:
+            profiles = [p for p in profiles if self._theme_profile_matches(p, query)]
         if not profiles:
             row = Adw.ActionRow()
-            row.set_title("No profile themes saved")
-            row.set_subtitle(
-                "Select Add current to save the current look with tags"
-            )
+            if query:
+                row.set_title("No matches")
+                row.set_subtitle(f"No themes match “{query}”")
+            else:
+                row.set_title("No themes yet")
+                row.set_subtitle(
+                    "Select “Add current” to save the current look as a theme"
+                )
             row.add_css_class("dim")
-            expander.add_row(row)
-            self._appearance_profile_rows.append(row)
-        else:
-            for profile in profiles:
-                row = Adw.ActionRow()
-                row.set_title(str(profile.get("label") or "Profile"))
-                parts = []
-                if profile.get("tags"):
-                    parts.append("Tags: " + str(profile.get("tags")))
-                if profile.get("description"):
-                    parts.append(str(profile.get("description")))
-                if not parts:
-                    parts.append("No tags — model can still match by label")
-                row.set_subtitle(" · ".join(parts)[:240])
-                apply_btn = Gtk.Button(label="Apply")
-                apply_btn.add_css_class("flat")
-                apply_btn.set_valign(Gtk.Align.CENTER)
-                apply_btn.set_tooltip_text(
-                    "Apply this appearance profile theme now"
+            group.add(row)
+            self._theme_library_rows.append(row)
+        for profile in profiles:
+            row = self._theme_library_row(profile)
+            group.add(row)
+            self._theme_library_rows.append(row)
+        self._polish_settings_page(group)
+        hint = getattr(self, "_theme_library_hint", None)
+        if hint is not None:
+            hint.set_subtitle(self._appearance_profiles_summary())
+        self._sync_theme_library_preview()
+
+    def _select_theme_profile(self, profile):
+        self._theme_library_selected = str(profile.get("id") or "")
+        self._sync_theme_library_preview()
+
+    def _sync_theme_library_preview(self):
+        preview = getattr(self, "_theme_library_preview", None)
+        if isinstance(preview, dict):
+            draw = preview.get("draw")
+            if draw is not None:
+                draw.queue_draw()
+
+    def _edit_appearance_profile(self, profile_id):
+        if self._apply_appearance_profile(profile_id) is None:
+            return
+        self.show_appearance_editor(profile_id)
+
+    def _attach_appearance_controls(self, group):
+        for row in getattr(self, "_appearance_rows", []):
+            if row is not None and row.get_parent() is None:
+                group.add(row)
+
+    def show_appearance_editor(self, profile_id=None):
+        self._appearance_editor_profile = profile_id
+        win = Adw.Window()
+        win.set_title("Edit appearance")
+        win.set_transient_for(self)
+        win.set_modal(True)
+        self._prepare_utility_window(win, 560, 720)
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        save_btn = self._icon_label_button(
+            "document-save-symbolic", "Save", "Save these appearance options"
+        )
+        save_btn.add_css_class("suggested-action")
+        save_btn.connect("clicked", lambda *_: self._save_appearance_editor(win))
+        header.pack_end(save_btn)
+        cancel_btn = self._icon_label_button(
+            "window-close-symbolic", "Cancel", "Close without saving"
+        )
+        cancel_btn.add_css_class("flat")
+        cancel_btn.connect("clicked", lambda *_: win.close())
+        header.pack_start(cancel_btn)
+        self._fit_header_action_buttons(
+            win, [cancel_btn, save_btn], breakpoint=380
+        )
+        toolbar.add_top_bar(header)
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title="Appearance",
+            description=(
+                "Edit the current appearance; these options are saved into a "
+                "theme and reapplied whenever you use it"
+            ),
+        )
+        self._attach_appearance_controls(group)
+        page.add(group)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(page)
+        toolbar.set_content(scroller)
+        win.set_content(toolbar)
+        self._appearance_editor_group = group
+        self._appearance_editor_win = win
+        win.connect("close-request", lambda *_a: self._close_appearance_editor())
+        win.present()
+
+    def _close_appearance_editor(self):
+        group = getattr(self, "_appearance_editor_group", None)
+        if group is not None:
+            for row in list(getattr(self, "_appearance_rows", [])):
+                if row is not None and row.get_parent() is group:
+                    try:
+                        group.remove(row)
+                    except Exception:  # noqa: BLE001
+                        pass
+        self._appearance_editor_group = None
+        self._appearance_editor_win = None
+        self._appearance_editor_profile = None
+        return False
+
+    def _save_appearance_editor(self, win):
+        profile_id = getattr(self, "_appearance_editor_profile", None)
+        if profile_id:
+            profiles = normalize_appearance_profiles(self.cfg)
+            profile = next(
+                (p for p in profiles if p.get("id") == profile_id), None
+            )
+            if profile is not None:
+                profile["settings"] = snapshot_appearance_settings(self.cfg)
+                self.cfg["appearance_profiles"] = profiles
+                self.cfg["appearance_active_profile"] = profile_id
+                save_config(self.cfg)
+                self._refresh_appearance_profile_rows()
+                self._set_chat_status(
+                    f"Appearance theme updated · {profile.get('label')}"
                 )
-                apply_btn.connect(
-                    "clicked",
-                    lambda _button, pid=profile.get("id"): self._apply_appearance_profile(
-                        pid, announce=True
-                    ),
-                )
-                remove_btn = Gtk.Button.new_from_icon_name(
-                    "user-trash-symbolic"
-                )
-                remove_btn.add_css_class("flat")
-                remove_btn.set_valign(Gtk.Align.CENTER)
-                remove_btn.set_tooltip_text("Remove this appearance profile")
-                remove_btn.connect(
-                    "clicked",
-                    lambda _button, pid=profile.get("id"): self._remove_appearance_profile(
-                        pid
-                    ),
-                )
-                row.add_suffix(apply_btn)
-                row.add_suffix(remove_btn)
-                expander.add_row(row)
-                self._appearance_profile_rows.append(row)
-        expander.set_subtitle(self._appearance_profiles_summary())
+        self._close_appearance_editor()
+        win.close()
 
     def _add_appearance_profile(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -22606,8 +22944,6 @@ class MainWindow(Adw.ApplicationWindow):
             self.cfg["appearance_active_profile"] = profile["id"]
             save_config(self.cfg)
             self._refresh_appearance_profile_rows()
-            if hasattr(self, "appearance_profiles_expander"):
-                self.appearance_profiles_expander.set_expanded(True)
             self._set_chat_status(
                 f"Appearance profile saved · {profile['label']}"
             )
@@ -27798,31 +28134,25 @@ class MainWindow(Adw.ApplicationWindow):
         self._refresh_gpu_subtitles()
 
     def _refresh_gpu_subtitles(self):
-        gpus = getattr(self, "gpus", [])
+        # Descriptions stay static so the resolved GPU name never rewrites the
+        # row (which made the GPU selection visibly flicker as Auto re-resolved).
         if hasattr(self, "tuning_model_gpu"):
-            chosen = resolve_model_gpu_id(self.cfg, gpus)
-            label = _gpu_label(gpus, chosen)
             if str(self.cfg.get("model_gpu") or "auto") == "auto":
                 self.tuning_model_gpu.set_subtitle(
-                    "Auto picks the best available GPU for model loading"
-                    + (f" ({label})" if label else "")
+                    "Auto selects the best available GPU for model loading"
                 )
             else:
                 self.tuning_model_gpu.set_subtitle(
-                    "Loads models on " + (label or "the selected GPU")
+                    "Loads models on the selected GPU"
                 )
         if hasattr(self, "vrm_gpu_row"):
-            chosen = resolve_vrm_gpu_id(self.cfg, gpus)
-            label = _gpu_label(gpus, chosen)
             if str(self.cfg.get("vrm_gpu") or "auto") == "auto":
                 self.vrm_gpu_row.set_subtitle(
                     "Auto prefers a GPU the model is not offloaded on"
-                    + (f" ({label})" if label else "")
                 )
             else:
                 self.vrm_gpu_row.set_subtitle(
-                    "Renders every VRM viewer on "
-                    + (label or "the selected GPU")
+                    "Renders every VRM viewer on the selected GPU"
                 )
 
     def _on_model_gpu_changed(self, row, _pspec):
@@ -30531,7 +30861,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._autosave_local_session()
         if len(self.history) > 24:
             self.history = self.history[-24:]
-        if initial and not messages:
+        if initial and not messages and self._avatar_mode() != "chat":
             self._add_message(
                 "assistant", "Pick a model (or leave Auto) and ask anything."
             )
