@@ -99,6 +99,8 @@ function backgroundImageUrl(value) {
 // Downscale the chosen background to a tiny PNG data URL. The renderer samples
 // it for scene lighting, so the avatar is lit by the colors actually behind
 // it while the file itself stays local.
+let backgroundLightingCache = { key: "", data: "" };
+
 function backgroundLightingDataUrl(value) {
   const raw = String(value || "").trim();
   if (!raw) return "";
@@ -112,14 +114,28 @@ function backgroundLightingDataUrl(value) {
   } else if (!path.isAbsolute(raw)) {
     return "";
   }
+  // Decoding a full-size wallpaper every ambient-lighting poll would stall the
+  // main process; only re-derive the 32px sample when the file changes.
+  let key = "";
   try {
-    const image = nativeImage.createFromPath(filePath);
-    if (image.isEmpty()) return "";
-    const small = image.resize({ width: 32, height: 32, quality: "good" });
-    return small.toDataURL();
+    const stat = fs.statSync(filePath);
+    key = `${filePath}|${stat.mtimeMs}|${stat.size}`;
   } catch {
     return "";
   }
+  if (backgroundLightingCache.key === key) return backgroundLightingCache.data;
+  let data = "";
+  try {
+    const image = nativeImage.createFromPath(filePath);
+    if (!image.isEmpty()) {
+      const small = image.resize({ width: 32, height: 32, quality: "good" });
+      data = small.toDataURL();
+    }
+  } catch {
+    data = "";
+  }
+  backgroundLightingCache = { key, data };
+  return data;
 }
 
 function avatarSelfieDataUrl() {
@@ -773,6 +789,13 @@ function readChatSettings() {
       : themeDark
         ? DARK_THEME_COLORS
         : LIGHT_THEME_COLORS;
+  // Mirror the GTK chat bubble defaults exactly: unset user/thinking colors
+  // follow the accent, unset assistant/text colors follow the theme surface
+  // foreground, and all three alphas match their GTK defaults.
+  const bubbleUser = effectiveAccent(cfg.chat_bubble_user || accent);
+  const bubbleAssistant = effectiveAccent(cfg.chat_bubble_assistant || palette.fg);
+  const bubbleThinking = effectiveAccent(cfg.chat_bubble_thinking || accent);
+  const chatTextColor = effectiveAccent(cfg.chat_text_color || palette.fg);
   const chatboxColor = /^#[0-9a-fA-F]{6}$/.test(
     String(cfg.chatbox_color || "").trim()
   )
@@ -828,13 +851,13 @@ function readChatSettings() {
     composerAccent: accent,
     composerAccentFg: contrastForeground(accent),
     composerHover: Boolean(cfg.chat_composer_hover),
-    bubbleUser: effectiveAccent(cfg.chat_bubble_user || cfg.accent || "blue"),
-    bubbleAssistant: String(cfg.chat_bubble_assistant || ""),
-    bubbleThinking: String(cfg.chat_bubble_thinking || ""),
+    bubbleUser,
+    bubbleAssistant,
+    bubbleThinking,
     bubbleUserAlpha: number(cfg.chat_bubble_user_alpha, 60),
     bubbleAssistantAlpha: number(cfg.chat_bubble_assistant_alpha, 30),
     bubbleThinkingAlpha: number(cfg.chat_bubble_thinking_alpha, 30),
-    textColor: String(cfg.chat_text_color || ""),
+    textColor: chatTextColor,
     textSize: number(cfg.chat_text_size, 14),
     fontFamily: String(cfg.chat_font_family || ""),
     fontUser: String(cfg.chat_font_user ?? cfg.chat_font_family ?? ""),
@@ -881,7 +904,7 @@ let activeChatController = null;
 function sendToRenderer(channel, ...args) {
   try {
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
-      sendToRenderer(channel, ...args);
+      win.webContents.send(channel, ...args);
     }
   } catch {
     /* window is going away */
@@ -1373,6 +1396,7 @@ let lowerTimer = null;
 let frameSocket = null;
 let frameBuffer = Buffer.alloc(0);
 let frameConnected = false;
+let quitting = false;
 
 // Spout2-compatible video output. Native Spout2 is Windows-only; on Linux the
 // viewer publishes a PipeWire video stream with the same Stream/Output/Video
@@ -1639,20 +1663,32 @@ function syncSpout2Config() {
 }
 
 app.on("before-quit", () => {
+  quitting = true;
   spout2Stop(true);
 });
 
 function sendSocketMessage(type, payload) {
-  if (!frameSocket || !frameSocket.writable) return;
+  if (!frameSocket || !frameSocket.writable) return false;
   try {
     const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload || "");
+    // Never let a stalled frame consumer make Node buffer frames without
+    // bound: dropping stale frames is far better than an OOM freeze.
+    const pending = Number(frameSocket.writableLength || 0);
+    if (type === 1) {
+      const limit = Math.max(8 * 1024 * 1024, data.length * 2);
+      if (pending > limit) return false;
+    } else if (pending > 4 * 1024 * 1024) {
+      return false;
+    }
     const header = Buffer.alloc(5);
     header[0] = type;
     header.writeUInt32BE(data.length, 1);
     frameSocket.write(header);
     frameSocket.write(data);
+    return true;
   } catch {
     /* socket closed between checks */
+    return false;
   }
 }
 
@@ -1885,9 +1921,19 @@ function connectFrameSocket() {
   });
   frameSocket.on("data", (chunk) => {
     frameBuffer = Buffer.concat([frameBuffer, chunk]);
+    if (frameBuffer.length > 8 * 1024 * 1024) {
+      // Control messages are tiny; a runaway length prefix must never grow
+      // the parser buffer without bound.
+      frameSocket.destroy();
+      return;
+    }
     while (frameBuffer.length >= 5) {
       const type = frameBuffer[0];
       const length = frameBuffer.readUInt32BE(1);
+      if (length > 4 * 1024 * 1024) {
+        frameSocket.destroy();
+        return;
+      }
       if (frameBuffer.length < 5 + length) break;
       const payload = frameBuffer.subarray(5, 5 + length);
       frameBuffer = frameBuffer.subarray(5 + length);
@@ -1905,7 +1951,12 @@ function connectFrameSocket() {
   });
   frameSocket.on("close", () => {
     frameConnected = false;
-    if (mode === "offscreen") app.quit();
+    if (mode === "offscreen" || (mode === "window" && !preview)) {
+      // The GTK host owns this socket. If it goes away, either finish the
+      // offscreen stream or close the floating avatar so no orphan window is
+      // left behind. Preview windows keep their normal lifetime.
+      app.quit();
+    }
   });
 }
 
@@ -1984,7 +2035,12 @@ function createWindow() {
   let chatSettingsTimer = null;
   let avatarModelTimer = null;
   let backgroundImageTimer = null;
-  let ambientLightingTimer = null;  const saved = loadState();
+  let ambientLightingTimer = null;
+  let heartbeatTimer = null;
+  let recoveryTimer = null;
+  let stableTimer = null;
+  let recoveryAttempts = 0;
+  const saved = loadState();
   const work = screen.getPrimaryDisplay().workArea;
   const width = mode === "window" && !preview ? saved.width || startWidth : startWidth;
   const height = mode === "window" && !preview ? saved.height || startHeight : startHeight;
@@ -2224,6 +2280,70 @@ function createWindow() {
   if (backgroundSize) query.set("bg-size", backgroundSize);
   if (backgroundPosition) query.set("bg-pos", backgroundPosition);
   if (mode === "window") query.set("pinned", layer === "top" ? "1" : "0");
+  const viewerFile = path.join(__dirname, "viewer.html");
+  const viewerSearch = query.toString();
+
+  // A renderer that crashes or hangs must recover instead of leaving a dead
+  // desktop avatar window or a frozen in-chat stage. Reload the page with a
+  // short, exponentially backed-off retry so a corrupt model can't trigger a
+  // tight crash loop that locks the whole desktop.
+  const recoverRenderer = (reason) => {
+    if (quitting || !win || win.isDestroyed()) return;
+    if (recoveryTimer) return;
+    recoveryAttempts += 1;
+    const delay = Math.min(
+      30000,
+      750 * Math.pow(2, Math.min(6, recoveryAttempts - 1))
+    );
+    console.error(
+      `[rosark] avatar renderer ${reason}; reloading in ${delay}ms`
+    );
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null;
+      if (quitting || !win || win.isDestroyed()) return;
+      try {
+        win.loadFile(viewerFile, { search: viewerSearch });
+      } catch {
+        try {
+          win.webContents.reload();
+        } catch {
+          /* window is going away */
+        }
+      }
+    }, delay);
+    recoveryTimer.unref?.();
+  };
+  const handleUnresponsive = () => {
+    if (quitting || !win || win.isDestroyed() || recoveryTimer) return;
+    console.error("[rosark] avatar renderer unresponsive; restarting");
+    try {
+      win.webContents.forcefullyCrashRenderer();
+    } catch {
+      recoverRenderer("unresponsive");
+    }
+  };
+  win.webContents.on("render-process-gone", (_event, details) => {
+    const reason = details?.reason || "unknown";
+    if (reason === "clean-exit") return;
+    console.error(
+      `[rosark] avatar renderer process gone (${reason}, exit ${details?.exitCode})`
+    );
+    recoverRenderer(`render-process-gone (${reason})`);
+  });
+  win.webContents.on("unresponsive", handleUnresponsive);
+  win.on("unresponsive", handleUnresponsive);
+  win.webContents.on("did-fail-load", (_event, code, desc, url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return;
+    console.error(`[rosark] avatar failed to load (${code}: ${desc})`);
+    recoverRenderer("did-fail-load");
+  });
+
+  // Heartbeat so the GTK host can tell a live-but-stalled viewer (whose main
+  // process no longer produces frames or messages) from a healthy one.
+  heartbeatTimer = setInterval(() => {
+    if (frameConnected) sendStatus({ type: "heartbeat", ts: Date.now() });
+  }, 2000);
+
   win.webContents.on("did-finish-load", () => {
     if (mode === "offscreen") sendStatus({ type: "ready" });
     if (mode === "window" && !preview) showFloatingWindow();
@@ -2238,8 +2358,14 @@ function createWindow() {
       bottom: lastChromeInset,
       top: lastChromeInsetTop,
     });
+    // A page that stays up for a while has recovered; reset the retry backoff.
+    if (stableTimer) clearTimeout(stableTimer);
+    stableTimer = setTimeout(() => {
+      recoveryAttempts = 0;
+    }, 15000);
+    stableTimer.unref?.();
   });
-  win.loadFile(path.join(__dirname, "viewer.html"), { search: query.toString() });
+  win.loadFile(viewerFile, { search: viewerSearch });
 
   // Follow live theme changes: the GTK host rewrites this file whenever the
   // active background color changes.
@@ -2395,6 +2521,9 @@ function createWindow() {
     if (avatarModelTimer) clearInterval(avatarModelTimer);
     if (backgroundImageTimer) clearInterval(backgroundImageTimer);
     if (ambientLightingTimer) clearInterval(ambientLightingTimer);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    if (recoveryTimer) clearTimeout(recoveryTimer);
+    if (stableTimer) clearTimeout(stableTimer);
     if (frameSocket) {
       try {
         frameSocket.destroy();
@@ -5663,6 +5792,30 @@ ipcMain.handle("avatar:spout2-status", () => {
   };
 });
 
-app.whenReady().then(createWindow);
+app.whenReady()
+  .then(createWindow)
+  .catch((error) => {
+    console.error("[rosark] failed to start avatar viewer:", error);
+    app.quit();
+  });
 
 app.on("window-all-closed", () => app.quit());
+
+// A crashed GPU/utility child must not take the whole viewer down silently.
+// Chromium restarts the GPU process on its own; the renderer's context-loss
+// handling recovers the canvas, and render-process-gone reloads the page.
+app.on("child-process-gone", (_event, details) => {
+  if (details?.reason === "clean-exit") return;
+  console.error(
+    `[rosark] child process gone (${details?.type || "unknown"}: ${details?.reason || "unknown"})`
+  );
+});
+
+// Stray main-process errors should be logged rather than killing a running
+// avatar window; every recoverable path is already wrapped.
+process.on("uncaughtException", (error) => {
+  console.error("[rosark] uncaught main-process exception:", error);
+});
+process.on("unhandledRejection", (reason) => {
+  console.error("[rosark] unhandled rejection:", reason);
+});

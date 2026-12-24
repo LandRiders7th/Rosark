@@ -52,6 +52,15 @@ let cameraChangedAt = 0;
 let lightingChangedAt = 0;
 let lastLookChangeAt = 0;
 let selfieTimer = null;
+let contextLost = false;
+let lastRenderErrorAt = 0;
+
+function reportViewerError(error) {
+  const now = performance.now();
+  if (now - lastRenderErrorAt < 1000) return;
+  lastRenderErrorAt = now;
+  console.error("[rosark] avatar render error:", error);
+}
 
 document.body.classList.add(
   MODE === "embed" || MODE === "offscreen" ? "embed-mode" : "window-mode"
@@ -407,6 +416,29 @@ const renderer = new THREE.WebGLRenderer({
   powerPreference: "high-performance",
 });
 renderer.setClearColor(0x000000, 0);
+// A lost WebGL context (GPU reset/driver hiccup) must pause drawing instead
+// of throwing every frame. Three.js restores its own state on the
+// "webglcontextrestored" event; prevent the default so the browser actually
+// attempts that restore.
+canvas.addEventListener("webglcontextlost", (event) => {
+  event.preventDefault();
+  contextLost = true;
+  try {
+    loading.hidden = false;
+    loading.textContent = "Restoring graphics…";
+  } catch {
+    /* ignore */
+  }
+});
+canvas.addEventListener("webglcontextrestored", () => {
+  contextLost = false;
+  try {
+    renderer.resetState();
+  } catch {
+    /* ignore */
+  }
+  loading.hidden = true;
+});
 // Cap pixel ratio at 1.5 to keep fill rate and frame time low on phone-sized
 // and high-DPI displays; this is the biggest single source of VRM viewer lag.
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
@@ -2452,6 +2484,17 @@ function setExpression(name, value) {
 
 function animate() {
   requestAnimationFrame(animate);
+  if (contextLost) return;
+  try {
+    animateFrame();
+  } catch (error) {
+    // A bad model/gesture must not stop the loop or spam the console into a
+    // CPU spin; keep rendering what we can and report at a low rate.
+    reportViewerError(error);
+  }
+}
+
+function animateFrame() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = clock.elapsedTime;
   const now = performance.now();

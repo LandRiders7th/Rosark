@@ -2179,6 +2179,110 @@ def read_key(path):
         return ""
 
 
+def terminate_process_group(proc, timeout=0.8, force=False):
+    """Stop a process group without ever blocking the GTK main loop for long.
+
+    Electron viewers run in their own session/process group; a hung or crashed
+    renderer must be reaped quickly (SIGTERM, then SIGKILL) so the UI never
+    freezes while waiting on a stuck child.
+    """
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:  # noqa: BLE001
+        return
+    if force:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=0.3)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+class SocketMessageWriter:
+    """Queue JSON control messages onto a Unix socket from a worker thread.
+
+    The GTK host must never call a blocking ``sendall`` from the main loop:
+    if the Electron viewer stalls, that stalls the entire desktop. Messages
+    are queued here instead, and stale frames are dropped once the bounded
+    queue fills so a flood of pointer events cannot grow memory without limit.
+    """
+
+    def __init__(self, conn, max_messages=256):
+        self._conn = conn
+        self._queue = queue.Queue(maxsize=max_messages)
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def send(self, payload):
+        try:
+            data = json.dumps(payload).encode("utf-8")
+        except (TypeError, ValueError):
+            return False
+        frame = bytes([2]) + struct.pack(">I", len(data)) + data
+        try:
+            self._queue.put_nowait(frame)
+            return True
+        except queue.Full:
+            return False
+
+    def _run(self):
+        while True:
+            frame = self._queue.get()
+            if frame is None:
+                return
+            try:
+                self._conn.sendall(frame)
+            except OSError:
+                return
+
+    def close(self):
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+
+
+def shutdown_socket(conn):
+    """Best-effort wake a blocked reader/writer so closing never hangs."""
+    if conn is None:
+        return
+    try:
+        conn.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
 def lu_api_base(cfg=None):
     cfg = cfg or {}
     base = str(cfg.get("lu_api_base") or "http://127.0.0.1:8129/v1").strip()
@@ -13782,6 +13886,10 @@ class VrmPreviewStream:
         self._server = None
         self._conn = None
         self._lock = threading.Lock()
+        self._writer = None
+        self._frame_lock = threading.Lock()
+        self._pending_frame = None
+        self._frame_scheduled = False
         self._sock_dir = None
         self._closed = False
         self._start()
@@ -13837,10 +13945,16 @@ class VrmPreviewStream:
 
     def _reader(self, server):
         conn = None
+        writer = None
         try:
             conn, _addr = server.accept()
+            if self._closed:
+                shutdown_socket(conn)
+                return
+            writer = SocketMessageWriter(conn)
             with self._lock:
                 self._conn = conn
+                self._writer = writer
             GLib.idle_add(self._first_frame)
             buffer = b""
             while not self._closed:
@@ -13851,9 +13965,14 @@ class VrmPreviewStream:
                 if not chunk:
                     break
                 buffer += chunk
+                if len(buffer) > 64 * 1024 * 1024:
+                    break
                 while len(buffer) >= 5:
                     kind = buffer[0]
                     length = struct.unpack(">I", buffer[1:5])[0]
+                    if length > 64 * 1024 * 1024 or length < 0:
+                        buffer = b""
+                        break
                     if len(buffer) < 5 + length:
                         break
                     payload = buffer[5 : 5 + length]
@@ -13862,12 +13981,21 @@ class VrmPreviewStream:
                         w, h, stride = struct.unpack(">III", payload[:12])
                         data = payload[12:]
                         if (
-                            w > 0
-                            and h > 0
+                            0 < w <= 8192
+                            and 0 < h <= 8192
                             and stride >= w * 4
                             and len(data) >= stride * h
                         ):
-                            GLib.idle_add(self._show, w, h, stride, data)
+                            with self._frame_lock:
+                                self._pending_frame = (
+                                    w,
+                                    h,
+                                    stride,
+                                    data,
+                                )
+                                if not self._frame_scheduled:
+                                    self._frame_scheduled = True
+                                    GLib.idle_add(self._drain_frame)
                     elif kind == 3 and payload:
                         try:
                             message = json.loads(payload.decode("utf-8"))
@@ -13884,11 +14012,19 @@ class VrmPreviewStream:
             with self._lock:
                 if self._conn is conn:
                     self._conn = None
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                    self._writer = None
+            if writer is not None:
+                writer.close()
+            shutdown_socket(conn)
+
+    def _drain_frame(self):
+        with self._frame_lock:
+            frame = self._pending_frame
+            self._pending_frame = None
+            self._frame_scheduled = False
+        if frame is not None:
+            self._show(*frame)
+        return False
 
     def _deliver_playback(self, message):
         callback = self.on_playback
@@ -13943,15 +14079,13 @@ class VrmPreviewStream:
 
     def send(self, payload):
         with self._lock:
-            conn = self._conn
-            if conn is None:
-                return False
-            try:
-                data = json.dumps(payload).encode("utf-8")
-                conn.sendall(bytes([2]) + struct.pack(">I", len(data)) + data)
-                return True
-            except (OSError, ValueError):
-                return False
+            writer = self._writer
+        if writer is None:
+            return False
+        try:
+            return writer.send(payload)
+        except Exception:  # noqa: BLE001
+            return False
 
     def play(self, name, attempts=0):
         key = str(name or "").strip()
@@ -13969,11 +14103,14 @@ class VrmPreviewStream:
         with self._lock:
             conn = self._conn
             self._conn = None
-        if conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
+            writer = self._writer
+            self._writer = None
+        if writer is not None:
+            writer.close()
+        shutdown_socket(conn)
+        with self._frame_lock:
+            self._pending_frame = None
+            self._frame_scheduled = False
         server = self._server
         self._server = None
         if server is not None:
@@ -13991,15 +14128,7 @@ class VrmPreviewStream:
         self._stop_socket()
         proc = self._proc
         self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        terminate_process_group(proc, timeout=0.8)
 
 
 class MainWindow(Adw.ApplicationWindow):
@@ -14078,6 +14207,22 @@ class MainWindow(Adw.ApplicationWindow):
         self.avatar_frame_dir = None
         self.avatar_stream_owner = None
         self.avatar_frame_lock = threading.Lock()
+        # Bounded, non-blocking frame handling: the reader thread parks the
+        # latest BGRA frame under a dedicated lock and schedules at most one
+        # idle callback, so a 30fps stream can never flood the main loop and
+        # freeze the desktop.
+        self.avatar_frame_queue_lock = threading.Lock()
+        self._pending_avatar_frame = None
+        self._avatar_frame_pending = False
+        self.avatar_control_writer = None
+        self._avatar_stream_generation = 0
+        self._avatar_last_rx = 0.0
+        # Crash/hang recovery with exponential backoff.
+        self._avatar_restart_kind = None
+        self._avatar_restart_at = 0.0
+        self._avatar_restart_delay = 1.0
+        self._avatar_embed_started_at = 0.0
+        self._avatar_window_started_at = 0.0
         self._viewer_diagnostics = None
         self._viewer_chatbox_visible = False
         self.tts_proc = None
@@ -24137,6 +24282,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _apply_avatar(self):
         if not hasattr(self, "avatar_slot"):
             return
+        self._cancel_avatar_restart()
         mode = self._avatar_mode()
         self._apply_chat_layout(mode)
         self.avatar_slot.set_visible(mode == "chat")
@@ -24481,8 +24627,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.avatar_frame_path = sock_path
         self.avatar_frame_dir = sock_dir
         self.avatar_stream_owner = owner
+        self._avatar_stream_generation += 1
+        self._avatar_last_rx = time.monotonic()
         threading.Thread(
-            target=self._avatar_frame_reader, args=(server,), daemon=True
+            target=self._avatar_frame_reader,
+            args=(server, self._avatar_stream_generation),
+            daemon=True,
         ).start()
         return sock_path
 
@@ -24549,18 +24699,19 @@ class MainWindow(Adw.ApplicationWindow):
         self.avatar_embed_rect = (width, height)
         self.avatar_embed_mapped = False
         self._last_composer_inset = None
+        self._avatar_embed_started_at = time.monotonic()
+        self._avatar_last_rx = time.monotonic()
+        self._cancel_avatar_restart("embed")
 
     # -- offscreen avatar stream -----------------------------------------
     def _send_avatar_control(self, payload):
-        conn = self.avatar_frame_conn
-        if conn is None:
+        with self.avatar_frame_lock:
+            writer = self.avatar_control_writer
+        if writer is None:
             return
         try:
-            data = json.dumps(payload).encode("utf-8")
-            frame = bytes([2]) + struct.pack(">I", len(data)) + data
-            with self.avatar_frame_lock:
-                conn.sendall(frame)
-        except (OSError, ValueError):
+            writer.send(payload)
+        except Exception:  # noqa: BLE001
             pass
 
     def _resize_avatar_live(self):
@@ -24654,13 +24805,20 @@ class MainWindow(Adw.ApplicationWindow):
         )
         return True
 
-    def _avatar_frame_reader(self, server):
+    def _avatar_frame_reader(self, server, generation):
         conn = None
+        writer = None
         try:
             conn, _addr = server.accept()
+            if generation != self._avatar_stream_generation:
+                shutdown_socket(conn)
+                return
             conn.settimeout(None)
+            writer = SocketMessageWriter(conn)
             with self.avatar_frame_lock:
                 self.avatar_frame_conn = conn
+                self.avatar_control_writer = writer
+            self._avatar_last_rx = time.monotonic()
             self._viewer_front_move_mode = None
             GLib.idle_add(lambda: (self._resize_avatar_live(), False)[1])
             GLib.idle_add(self._sync_settings_overlay_chat_chrome)
@@ -24672,10 +24830,17 @@ class MainWindow(Adw.ApplicationWindow):
                     break
                 if not chunk:
                     break
+                self._avatar_last_rx = time.monotonic()
                 buffer += chunk
+                if len(buffer) > 64 * 1024 * 1024:
+                    # A corrupt length prefix must never grow without bound.
+                    break
                 while len(buffer) >= 5:
                     kind = buffer[0]
                     length = struct.unpack(">I", buffer[1:5])[0]
+                    if length > 64 * 1024 * 1024 or length < 0:
+                        buffer = b""
+                        break
                     if len(buffer) < 5 + length:
                         break
                     payload = buffer[5 : 5 + length]
@@ -24684,18 +24849,21 @@ class MainWindow(Adw.ApplicationWindow):
                         width, height, stride = struct.unpack(">III", payload[:12])
                         pixels = payload[12:]
                         if (
-                            width > 0
-                            and height > 0
+                            0 < width <= 8192
+                            and 0 < height <= 8192
                             and stride >= width * 4
                             and len(pixels) >= stride * height
                         ):
-                            GLib.idle_add(
-                                self._show_avatar_frame,
-                                width,
-                                height,
-                                stride,
-                                pixels,
-                            )
+                            with self.avatar_frame_queue_lock:
+                                self._pending_avatar_frame = (
+                                    width,
+                                    height,
+                                    stride,
+                                    pixels,
+                                )
+                                if not self._avatar_frame_pending:
+                                    self._avatar_frame_pending = True
+                                    GLib.idle_add(self._drain_avatar_frame)
                     elif kind == 3 and payload:
                         try:
                             message = json.loads(payload.decode("utf-8"))
@@ -24759,11 +24927,20 @@ class MainWindow(Adw.ApplicationWindow):
             with self.avatar_frame_lock:
                 if self.avatar_frame_conn is conn:
                     self.avatar_frame_conn = None
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                    self.avatar_control_writer = None
+            if writer is not None:
+                writer.close()
+            shutdown_socket(conn)
+
+    def _drain_avatar_frame(self):
+        """Deliver the latest parked frame; coalescing drops any older ones."""
+        with self.avatar_frame_queue_lock:
+            frame = self._pending_avatar_frame
+            self._pending_avatar_frame = None
+            self._avatar_frame_pending = False
+        if frame is not None:
+            self._show_avatar_frame(*frame)
+        return False
 
     def _show_avatar_frame(self, width, height, stride, pixels):
         live = self.avatar_live
@@ -24797,11 +24974,7 @@ class MainWindow(Adw.ApplicationWindow):
         if self.avatar_embed_proc is None:
             return False
         if self.avatar_embed_proc.poll() is not None:
-            self.avatar_embed_proc = None
-            self.avatar_embed_mapped = False
-            if self.avatar_live is not None:
-                self.avatar_live.set_visible(False)
-            GLib.idle_add(lambda: (self._update_avatar_slot_bg(), False)[1])
+            self._handle_avatar_exit("embed", self.avatar_embed_proc)
             return False
         if (
             self._avatar_mode() != "chat"
@@ -24822,13 +24995,18 @@ class MainWindow(Adw.ApplicationWindow):
         if owner is not None and getattr(self, "avatar_stream_owner", None) != owner:
             return
         self.avatar_stream_owner = None
-        conn = self.avatar_frame_conn
-        self.avatar_frame_conn = None
-        if conn is not None:
-            try:
-                conn.close()
-            except OSError:
-                pass
+        self._avatar_stream_generation += 1
+        with self.avatar_frame_queue_lock:
+            self._pending_avatar_frame = None
+            self._avatar_frame_pending = False
+        with self.avatar_frame_lock:
+            conn = self.avatar_frame_conn
+            self.avatar_frame_conn = None
+            writer = self.avatar_control_writer
+            self.avatar_control_writer = None
+        if writer is not None:
+            writer.close()
+        shutdown_socket(conn)
         server = self.avatar_frame_server
         self.avatar_frame_server = None
         if server is not None:
@@ -24848,22 +25026,16 @@ class MainWindow(Adw.ApplicationWindow):
         if sock_dir:
             shutil.rmtree(sock_dir, ignore_errors=True)
 
-    def _stop_avatar_embed(self):
+    def _stop_avatar_embed(self, force=False):
         proc = self.avatar_embed_proc
         self.avatar_embed_proc = None
         self.avatar_embed_rect = None
         self.avatar_embed_mapped = False
         self._viewer_chatbox_visible = False
+        self._avatar_embed_started_at = 0.0
+        self._cancel_avatar_restart("embed")
         self._stop_avatar_stream("embed")
-        if proc is not None and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        terminate_process_group(proc, timeout=0.15 if force else 0.8, force=force)
         if self.avatar_live is not None:
             self.avatar_live.set_visible(False)
         GLib.idle_add(lambda: (self._update_avatar_slot_bg(), False)[1])
@@ -24918,25 +25090,142 @@ class MainWindow(Adw.ApplicationWindow):
                 "Avatar could not start",
                 f"Could not start avatar: {exc}",
             )
+            return
+        self._avatar_window_started_at = time.monotonic()
+        self._avatar_last_rx = time.monotonic()
+        self._cancel_avatar_restart("window")
 
-    def _stop_avatar_window(self):
+    def _stop_avatar_window(self, force=False):
         proc = self.avatar_window_proc
         self.avatar_window_proc = None
         self._viewer_chatbox_visible = False
-        if proc is not None and proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        self._avatar_window_started_at = 0.0
+        self._cancel_avatar_restart("window")
+        terminate_process_group(proc, timeout=0.15 if force else 0.8, force=force)
         self._stop_avatar_stream("window")
 
     def _stop_all_avatars(self):
         self._stop_avatar_embed()
         self._stop_avatar_window()
+
+    # -- avatar viewer crash/hang recovery --------------------------------
+    def _cancel_avatar_restart(self, kind=None):
+        current = getattr(self, "_avatar_restart_kind", None)
+        if kind is None or current == kind:
+            self._avatar_restart_kind = None
+            self._avatar_restart_at = 0.0
+            if kind is None:
+                self._avatar_restart_delay = 1.0
+
+    def _schedule_avatar_restart(self, kind):
+        if kind == "embed" and self._avatar_mode() != "chat":
+            return
+        if kind == "window" and self._avatar_mode() != "desktop":
+            return
+        delay = max(1.0, float(getattr(self, "_avatar_restart_delay", 1.0) or 1.0))
+        self._avatar_restart_kind = kind
+        self._avatar_restart_at = time.monotonic() + delay
+        self._avatar_restart_delay = min(30.0, delay * 2.0)
+
+    def _handle_avatar_exit(self, kind, proc):
+        """A viewer process exited without being asked to stop."""
+        if kind == "embed":
+            if getattr(self, "avatar_embed_proc", None) is not proc:
+                return
+            try:
+                code = proc.returncode
+            except Exception:  # noqa: BLE001
+                code = 0
+            self.avatar_embed_proc = None
+            self.avatar_embed_rect = None
+            self.avatar_embed_mapped = False
+            self._viewer_chatbox_visible = False
+            self._avatar_embed_started_at = 0.0
+            self._stop_avatar_stream("embed")
+            if self.avatar_live is not None:
+                self.avatar_live.set_visible(False)
+            GLib.idle_add(lambda: (self._update_avatar_slot_bg(), False)[1])
+            # An embedded renderer has no user close button; any exit while
+            # chat mode is active is unexpected and should recover.
+            if self._avatar_mode() == "chat":
+                self._schedule_avatar_restart("embed")
+        else:
+            if getattr(self, "avatar_window_proc", None) is not proc:
+                return
+            try:
+                code = proc.returncode
+            except Exception:  # noqa: BLE001
+                code = 0
+            self.avatar_window_proc = None
+            self._viewer_chatbox_visible = False
+            self._avatar_window_started_at = 0.0
+            self._stop_avatar_stream("window")
+            # A clean exit (close button) is intentional; only recover crashes.
+            if self._avatar_mode() == "desktop" and code not in (0, None):
+                self._schedule_avatar_restart("window")
+
+    def _handle_avatar_hang(self, kind):
+        """A live process stopped producing frames/heartbeats; restart it."""
+        if kind == "embed":
+            self._stop_avatar_embed(force=True)
+            self._schedule_avatar_restart("embed")
+        else:
+            self._stop_avatar_window(force=True)
+            self._schedule_avatar_restart("window")
+
+    def _check_avatar_viewer_health(self):
+        """Reap crashed viewers and restart hung ones with backoff."""
+        try:
+            mode = self._avatar_mode()
+        except Exception:  # noqa: BLE001
+            return
+        if mode not in ("chat", "desktop"):
+            self._cancel_avatar_restart()
+            return
+        kind = "embed" if mode == "chat" else "window"
+        now = time.monotonic()
+        proc = (
+            self.avatar_embed_proc
+            if mode == "chat"
+            else self.avatar_window_proc
+        )
+        if proc is not None:
+            try:
+                code = proc.poll()
+            except Exception:  # noqa: BLE001
+                code = None
+            if code is not None:
+                self._handle_avatar_exit(kind, proc)
+            else:
+                started = (
+                    self._avatar_embed_started_at
+                    if kind == "embed"
+                    else self._avatar_window_started_at
+                )
+                if started and now - started > 15.0:
+                    # It has been healthy for a while; reset the retry backoff.
+                    self._avatar_restart_delay = 1.0
+                    if self._avatar_restart_kind == kind:
+                        self._cancel_avatar_restart(kind)
+                last_rx = float(getattr(self, "_avatar_last_rx", 0.0) or 0.0)
+                reference = last_rx if last_rx > 0.0 else started
+                if reference and now - reference > 20.0:
+                    self._handle_avatar_hang(kind)
+                    return
+        if (
+            self._avatar_restart_kind == kind
+            and now >= self._avatar_restart_at
+        ):
+            self._avatar_restart_kind = None
+            self._avatar_restart_at = 0.0
+            if mode == "chat":
+                if self.get_visible() and self.view_stack.get_visible_child_name() in (
+                    "chat",
+                    "settings",
+                ):
+                    self._start_avatar_embed()
+            else:
+                self._start_avatar_window()
 
     def _choose_avatar_file(self):
         dialog = Gtk.FileDialog()
@@ -28538,6 +28827,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _tick(self):
         self.refresh()
         self._sync_shared_chat()
+        self._check_avatar_viewer_health()
         return True
 
     def refresh(self):
