@@ -8,11 +8,43 @@ const { pathToFileURL, fileURLToPath } = require("url");
 
 // Transparent, frameless windows on X11 need these before app readiness.
 app.commandLine.appendSwitch("enable-transparent-visuals");
-app.commandLine.appendSwitch("disable-gpu-compositing");
+// GPU-composited ARGB transparency works on AMD/Intel; only the NVIDIA driver
+// needs software compositing (otherwise the transparent window renders black
+// or flickers). On the same GPU that drives the display, keeping compositing
+// on the GPU instead of a software read-back path is also what stops a heavy
+// VRM window from stalling the whole desktop.
+if (hasNvidiaDriver()) {
+  app.commandLine.appendSwitch("disable-gpu-compositing");
+}
 app.commandLine.appendSwitch("disable-http-cache");
 // Replies are spoken without a click, so Chromium's autoplay gate must not
 // swallow the generated speech audio.
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
+function hasNvidiaDriver() {
+  try {
+    if (fs.existsSync("/proc/driver/nvidia/version")) return true;
+  } catch {
+    /* ignore */
+  }
+  try {
+    for (const entry of fs.readdirSync("/sys/class/drm")) {
+      if (!/^card\d+$/.test(entry)) continue;
+      try {
+        const vendor = fs
+          .readFileSync(path.join("/sys/class/drm", entry, "device", "vendor"), "utf8")
+          .trim()
+          .toLowerCase();
+        if (vendor === "0x10de") return true;
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return false;
+}
 
 function arg(name, fallback) {
   const prefix = `--${name}=`;
@@ -1610,7 +1642,7 @@ function spout2StartWindow(xid) {
     "ximagesrc",
     `xid=${xid}`,
     "show-pointer=false",
-    "use-damage=false",
+    "use-damage=true",
     "!",
     "video/x-raw,framerate=30/1",
     "!",
@@ -2071,7 +2103,11 @@ function createWindow() {
     transparent,
     backgroundColor: transparent ? "#00000000" : normalizeBackground(embedBg),
     hasShadow: false,
-    resizable: true,
+    // Transparent windows must not be OS-resizable on Linux: the ARGB visual
+    // and the resize path can conflict and hang/crash the compositor. The
+    // floating avatar still resizes through its own grip via setBounds(),
+    // while framed preview windows keep normal resize behavior.
+    resizable: preview || !transparent,
     // Keep phone-sized windows usable; the viewer lays itself out down to
     // 300 CSS pixels wide and 400 pixels tall without controls leaving view.
     minWidth: preview ? undefined : 240,
@@ -2238,6 +2274,15 @@ function createWindow() {
   }
 
   if (mode === "window") {
+    // The floating avatar is composited live onto the desktop; rendering it
+    // at the display refresh rate just burns GPU/CPU on the same GPU that is
+    // driving the screen, which is how a heavy VRM can hang the whole system.
+    // 30fps keeps speech/lip-sync smooth while halving the load.
+    try {
+      win.webContents.setFrameRate(30);
+    } catch {
+      /* older Electron versions */
+    }
     if (layer === "top") {
       win.setAlwaysOnTop(true, "floating");
     } else {
@@ -2464,7 +2509,13 @@ function createWindow() {
         if (mode === "offscreen" && cfg.app_background_image) {
           url = backgroundLightingDataUrl(cfg.app_background_image);
           if (!url) url = "";
-        } else if (mode === "window" || mode === "embed") {
+        } else if (mode === "window") {
+          // Repeatedly grabbing the live root window (import -window root)
+          // to sample lighting behind a floating overlay both stalls the X
+          // server and adds load on the display-driving GPU. The desktop
+          // avatar keeps its configured lighting instead.
+          url = "";
+        } else if (mode === "embed") {
           url = await captureScreenLightingDataUrl();
         } else {
           url = backgroundLightingDataUrl(cfg.app_background_image);

@@ -445,7 +445,11 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
-renderer.shadowMap.enabled = true;
+// Shadow mapping doubles the draw work and is the heaviest single feature in
+// the pipeline. The floating desktop avatar is rendered on the same GPU that
+// drives the screen; skip shadows there (a faint ground blob) so a hang in
+// the viewer can never take the whole display down with it.
+renderer.shadowMap.enabled = !(MODE === "window" && !PREVIEW);
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const scene = new THREE.Scene();
