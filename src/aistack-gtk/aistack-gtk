@@ -11562,48 +11562,15 @@ class SessionSource(Gtk.Box):
         bar.append(label)
         self.append(bar)
 
-        paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
-        paned.set_vexpand(True)
-        self._paned = paned
-        self._wide_layout = None
-
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.listbox.connect("row-selected", self._on_selected)
         left_scroll = Gtk.ScrolledWindow()
         left_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        left_scroll.set_vexpand(True)
         left_scroll.set_child(self.listbox)
         self._left_scroll = left_scroll
-        paned.set_start_child(left_scroll)
-
-        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
-        self._right = right
-        self.title_label = Gtk.Label(label="Select a chat", xalign=0)
-        self.title_label.set_ellipsize(Pango.EllipsizeMode.END)
-        self.title_label.set_margin_top(8)
-        self.title_label.set_margin_bottom(6)
-        self.title_label.set_margin_start(10)
-        self.title_label.set_margin_end(10)
-        self.title_label.add_css_class("heading")
-        right.append(self.title_label)
-        self.view = Gtk.TextView()
-        self.view.set_editable(False)
-        self.view.set_cursor_visible(False)
-        self.view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.view.set_top_margin(8)
-        self.view.set_bottom_margin(8)
-        self.view.set_left_margin(10)
-        self.view.set_right_margin(10)
-        self.buffer = self.view.get_buffer()
-        self._make_tags()
-        view_scroll = Gtk.ScrolledWindow()
-        view_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        view_scroll.set_vexpand(True)
-        view_scroll.set_child(self.view)
-        right.append(view_scroll)
-        paned.set_end_child(right)
-        paned.set_position(280)
-        self.append(paned)
+        self.append(left_scroll)
         GLib.idle_add(lambda: (self._update_responsive_layout(), False)[1])
 
         self.refresh()
@@ -11659,46 +11626,8 @@ class SessionSource(Gtk.Box):
             self._delete_session(chat)
 
     def _update_responsive_layout(self):
-        """Stack the session list above the transcript on narrow windows."""
-        width = int(self.get_width() or 0)
-        if width <= 0:
-            # Hidden sidebar sources have no allocation of their own. Follow
-            # the host window so their toolbar minimum stays phone-friendly
-            # before the panel is first shown.
-            root = self.get_root()
-            if isinstance(root, Gtk.Window):
-                width = int(root.get_width() or 0)
-        if width <= 0:
-            return False
-        wide = width >= 520
-        if getattr(self, "_wide_layout", None) == wide:
-            return False
-        self._wide_layout = wide
-        if wide:
-            self._paned.set_orientation(Gtk.Orientation.HORIZONTAL)
-            self._paned.set_position(
-                max(150, min(280, int(width * 0.34)))
-            )
-        else:
-            self._paned.set_orientation(Gtk.Orientation.VERTICAL)
-            height = int(self.get_height() or 0) or 420
-            self._paned.set_position(
-                max(116, min(220, int(height * 0.34)))
-            )
+        """Sessions are a single full-width list with no preview pane."""
         return False
-
-    def _make_tags(self):
-        for name, weight, color in (
-            ("user", Pango.Weight.BOLD, "#3584e4"),
-            ("assistant", Pango.Weight.BOLD, "#2e9e4f"),
-            ("tool", Pango.Weight.BOLD, "#8a8a8a"),
-            ("system", Pango.Weight.BOLD, "#c07800"),
-            ("meta", Pango.Weight.NORMAL, "#8a8a8a"),
-        ):
-            tag = Gtk.TextTag.new(name)
-            tag.set_property("weight", weight)
-            tag.set_property("foreground", color)
-            self.buffer.get_tag_table().add(tag)
 
     def refresh(self):
         auto_groups = self._collector()
@@ -11730,9 +11659,6 @@ class SessionSource(Gtk.Box):
                 row = self._make_chat_row(chat)
                 self._chat_rows[row] = chat
                 self.listbox.append(row)
-        if not self._chat_rows:
-            self.title_label.set_text("No chats found")
-            self.buffer.set_text("")
         self._current = None
         self.continue_btn.set_sensitive(False)
         if hasattr(self, "rename_btn"):
@@ -12020,28 +11946,11 @@ class SessionSource(Gtk.Box):
         chat = self._chat_rows.get(row)
         if not chat:
             return
-        self.title_label.set_text(chat["title"])
         messages = self._transcript(chat["id"])[-250:]
         self._current = (chat, messages)
         self.continue_btn.set_sensitive(bool(messages))
         if hasattr(self, "rename_btn"):
             self.rename_btn.set_sensitive(True)
-        self.buffer.set_text("")
-        total = 0
-        for message in messages:
-            text = message.get("text") or ""
-            if total + len(text) > 400_000:
-                text = text[: max(0, 400_000 - total)]
-            role = str(message.get("role") or "assistant")
-            tag = "user" if role == "user" else "tool" if role == "tool" else "system" if role == "system" else "assistant"
-            end = self.buffer.get_end_iter()
-            self.buffer.insert_with_tags_by_name(end, f"{role.upper()}\n", tag)
-            end = self.buffer.get_end_iter()
-            self.buffer.insert(end, text + "\n\n")
-            total += len(text)
-            if total >= 400_000:
-                break
-        self.view.scroll_to_iter(self.buffer.get_start_iter(), 0.0, False, 0.0, 0.0)
         if self._on_preview:
             self._on_preview(chat, messages)
 
@@ -23202,6 +23111,13 @@ class MainWindow(Adw.ApplicationWindow):
             except (AttributeError, TypeError):
                 pass
         self._sync_theme_library_preview()
+
+    def _sync_theme_library_preview(self):
+        preview = getattr(self, "_theme_library_preview", None)
+        if isinstance(preview, dict):
+            draw = preview.get("draw")
+            if draw is not None:
+                draw.queue_draw()
 
     def _edit_appearance_profile(self, profile_id, owner=None):
         if self._apply_appearance_profile(profile_id) is None:
