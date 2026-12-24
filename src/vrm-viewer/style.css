@@ -1,0 +1,1146 @@
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: "Cantarell", "Noto Sans", sans-serif;
+  user-select: none;
+}
+
+#view {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: transparent;
+  cursor: grab;
+}
+
+#view:active {
+  cursor: grabbing;
+}
+
+.front-layers {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.front-layer {
+  position: absolute;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.front-layers.move-mode .front-layer {
+  pointer-events: auto;
+  cursor: move;
+}
+
+.front-layers.move-mode .front-layer.dragging {
+  cursor: grabbing;
+}
+
+/* While Alt/Super is held to move frame layers, chat controls must not
+   intercept the drag so layers behind the transcript can be grabbed too. */
+body.front-move-mode .chatbar,
+body.front-move-mode .chatbar * {
+  pointer-events: none !important;
+}
+
+#loading,
+#error {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: 10px 16px;
+  border-radius: 12px;
+  background: rgba(20, 20, 24, 0.82);
+  color: #f2f2f5;
+  font-size: 13px;
+  max-width: 85%;
+  text-align: center;
+  pointer-events: none;
+}
+
+#error {
+  background: rgba(120, 20, 30, 0.88);
+  white-space: pre-wrap;
+}
+
+.chrome {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 44px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  opacity: 0;
+  transition: opacity 140ms ease;
+  pointer-events: none;
+}
+
+body.window-mode:hover .chrome {
+  opacity: 1;
+}
+
+.dragbar {
+  flex: 1;
+  height: 30px;
+  -webkit-app-region: drag;
+  pointer-events: auto;
+}
+
+.buttons {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  /* The chrome is fully transparent until hovered; keep the buttons inert
+     while hidden so they never swallow clicks on the avatar or chatbar. */
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+
+body.window-mode:hover .chrome .buttons,
+body.window-mode:focus-within .chrome .buttons {
+  pointer-events: auto;
+}
+
+.buttons button {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 13px;
+  background: rgba(28, 28, 34, 0.62);
+  color: #f4f4f7;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.buttons button:hover {
+  background: rgba(60, 60, 72, 0.85);
+}
+
+.buttons button.active {
+  background: rgba(53, 132, 228, 0.9);
+}
+
+.grip {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  opacity: 0;
+  transition: opacity 140ms ease;
+  background:
+    linear-gradient(135deg, transparent 0 47.5%, color-mix(in srgb, var(--hold-line-color, #fff) 70%, transparent) 47.5% 52.5%, transparent 52.5%),
+    linear-gradient(135deg, transparent 0 67.5%, color-mix(in srgb, var(--hold-line-color, #fff) 45%, transparent) 67.5% 72.5%, transparent 72.5%);
+}
+
+body.window-mode:hover .grip {
+  opacity: 1;
+}
+
+body.pan-mode #view {
+  cursor: move;
+}
+
+body.pan-mode #view:active {
+  cursor: grabbing;
+}
+
+.chatbar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 12px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.chatbar-top {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.chatbar-tools {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+  flex: 0 0 auto;
+  pointer-events: none;
+}
+
+.chatbar-tools button {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--chat-button-bg, rgba(28, 28, 34, 0.72));
+  color: var(--chat-button-fg, #f4f4f7);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.chatbar-tools button:hover {
+  background: var(--chat-button-bg-hover, rgba(60, 60, 72, 0.9));
+}
+
+.chatbar-tools button:active {
+  background: var(
+    --chat-button-bg-active,
+    var(--chat-button-bg-hover, rgba(60, 60, 72, 0.9))
+  );
+}
+
+.tool-icon {
+  display: block;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+
+.icon-sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* The separate avatar window only shows its chat box while the main Rosark
+   window is minimized. */
+body.window-mode .chatbar {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 160ms ease, visibility 0s linear 160ms;
+}
+
+body.window-mode.program-minimized .chatbar {
+  opacity: 1;
+  visibility: visible;
+  /* The bar is only a layout container. Keeping it click-through lets the
+     avatar orbit/pan through its transparent gaps; the actual controls and
+     message bubbles opt back in below. */
+  pointer-events: none;
+  transition: opacity 160ms ease, visibility 0s;
+}
+
+body.window-mode.program-minimized .chatlog {
+  max-height: 44vh;
+}
+
+body.window-mode:not(.program-minimized) .chatbar,
+body.window-mode:not(.program-minimized) .chatbar:hover,
+body.window-mode:not(.program-minimized) .chatbar:focus-within {
+  opacity: 0 !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Hover-only chat box in the separate window, mirroring the in-chat composer:
+   it is shown only while the pointer is exactly over its rectangle. */
+body.window-mode.composer-hover .chatform,
+body.window-mode.composer-hover .chattools {
+  opacity: 0;
+  transition: none;
+}
+
+body.window-mode.composer-hover.composer-visible .chatform,
+body.window-mode.composer-hover.composer-visible .chattools {
+  opacity: 1;
+}
+
+body.window-mode.composer-hover.composer-visible .chatform {
+  pointer-events: auto;
+}
+
+body.window-mode.composer-hover:not(.composer-visible) .chatform,
+body.window-mode.composer-hover:not(.composer-visible) .chattools {
+  pointer-events: none;
+}
+
+body.window-mode.composer-hover:not(.composer-visible) .chatform input,
+body.window-mode.composer-hover:not(.composer-visible) .chatform button,
+body.window-mode.composer-hover:not(.composer-visible) .chattools button {
+  pointer-events: none;
+}
+
+.chatlog[hidden] {
+  display: none;
+}
+
+:root {
+  --bubble-user: rgba(53, 132, 228, 0.62);
+  --bubble-user-fg: #ffffff;
+  --bubble-assistant: rgba(255, 255, 255, 0.16);
+  --bubble-assistant-fg: #f2f2f5;
+  --bubble-thinking: rgba(53, 132, 228, 0.30);
+  --bubble-thinking-fg: #ffffff;
+  --chat-fg: #f2f2f5;
+  --chat-font-size: 13px;
+  --chat-font-family: "Cantarell", "Noto Sans", sans-serif;
+  --chat-font-user: var(--chat-font-family);
+  --chat-font-assistant: var(--chat-font-family);
+  --chat-scrollbar-width: 10px;
+  --chatbox-space: 64px;
+}
+
+.chatgrip {
+  flex: 1 1 auto;
+  height: 6px;
+  margin: 0;
+  border-radius: 99px;
+  background-color: color-mix(in srgb, var(--hold-line-color, #fff) 35%, transparent);
+  cursor: ns-resize;
+  touch-action: none;
+  opacity: 0;
+  pointer-events: auto;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+/* One reveal state is shared by embedded and separate-window viewers. */
+body.embed-mode .chatgrip {
+  /* Keep the thin strip clickable while leaving it invisible until hovered. */
+  pointer-events: auto;
+}
+
+.chatbar.chatgrip-visible .chatgrip,
+.chatgrip:hover {
+  opacity: 1;
+  background-color: color-mix(in srgb, var(--hold-line-color, #fff) 70%, transparent);
+}
+
+/* While dragging/orbiting the avatar the hold line stays completely out of
+   sight, including when the pointer crosses it with the button held down. */
+body.avatar-dragging .chatgrip {
+  opacity: 0 !important;
+  background-color: transparent !important;
+}
+
+body.chat-hidden .chatgrip,
+#chatbar:has(.chatlog[hidden]) .chatgrip {
+  display: none !important;
+  pointer-events: none !important;
+}
+
+/* With the conversation hidden, collapse the toolbar (including the
+   show/hide button) down to the bottom edge of the window, beneath the chat
+   box, instead of leaving it floating above an empty transcript. */
+body.window-mode.chat-hidden .chatbar {
+  flex-direction: column;
+  gap: 6px;
+  bottom: 0;
+  padding-bottom: 4px;
+}
+
+body.window-mode.chat-hidden .chatbar .chatform {
+  position: static;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  order: 1;
+  width: 100%;
+}
+
+body.window-mode.chat-hidden .chatbar .chattools {
+  position: static;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  order: 0;
+  width: 100%;
+  margin-bottom: 2px;
+}
+
+body.window-mode.chat-hidden .chatbar .chatbar-top {
+  order: 2;
+}
+
+body.embed-mode.chat-hidden .chatbar {
+  bottom: 2px;
+}
+
+.chatlog {
+  box-sizing: border-box;
+  max-height: 34vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  /* The chat box floats over the bottom of the transcript, so reserve room
+     under the last bubble for it while bubbles scroll behind the box. */
+  padding: 8px 8px calc(8px + var(--chatbox-space));
+  color: var(--chat-fg);
+  font-size: var(--chat-font-size);
+  font-family: var(--chat-font-family);
+  line-height: 1.4;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  backdrop-filter: none;
+  /* Empty transcript space stays click-through, so the avatar can be orbited
+     or panned anywhere no bubble is visible. */
+  pointer-events: none;
+}
+
+.chatlog::-webkit-scrollbar {
+  width: var(--chat-scrollbar-width);
+}
+
+.chatlog::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chatlog::-webkit-scrollbar-thumb {
+  border-radius: 99px;
+  background: color-mix(in srgb, var(--chat-fg) 38%, transparent);
+}
+
+.chatmsg,
+.chatthinking {
+  pointer-events: auto;
+}
+
+.chatmsg,
+.chatmsg .chattext,
+.chatthinking-body {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.chatmsg {
+  padding: 6px 9px;
+  border-radius: 9px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85), 0 0 2px rgba(0, 0, 0, 0.7);
+  backdrop-filter: none;
+}
+
+.chatmsg.user {
+  position: relative;
+  align-self: flex-end;
+  max-width: 88%;
+  background: var(--bubble-user);
+  color: var(--bubble-user-fg);
+  font-family: var(--chat-font-user);
+}
+
+.chat-rewind {
+  position: absolute;
+  left: -30px;
+  top: 50%;
+  transform: translateY(-50%);
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid
+    color-mix(in srgb, var(--bubble-user-fg) 20%, transparent);
+  border-radius: 50%;
+  background: var(--bubble-user);
+  color: var(--bubble-user-fg);
+  cursor: pointer;
+  pointer-events: auto;
+  opacity: 0;
+  transition: opacity 120ms ease, background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+/* Bridge the gap between the button and its bubble so the pointer can move
+   onto the button without losing the hover state that reveals it. */
+.chat-rewind::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -6px;
+  width: 6px;
+}
+
+.chatmsg.user:hover .chat-rewind,
+.chat-rewind:hover,
+.chat-rewind:focus-visible {
+  opacity: 1;
+}
+
+.chat-rewind:hover,
+.chat-rewind:active {
+  background: var(--bubble-user-hover, var(--bubble-user));
+  border-color: color-mix(in srgb, var(--bubble-user-fg) 75%, transparent);
+}
+
+.chat-rewind:focus-visible {
+  outline: 2px solid
+    color-mix(in srgb, var(--bubble-user-fg) 75%, transparent);
+  outline-offset: 1px;
+}
+
+.chat-rewind-icon {
+  display: block;
+  width: 13px;
+  height: 13px;
+  pointer-events: none;
+}
+
+.chatmsg.assistant {
+  align-self: flex-start;
+  max-width: 92%;
+  background: var(--bubble-assistant);
+  color: var(--bubble-assistant-fg);
+  font-family: var(--chat-font-assistant);
+}
+
+.chatthinking {
+  align-self: flex-start;
+  max-width: 92%;
+  min-width: 120px;
+  padding: 5px 9px;
+  border-radius: 9px;
+  color: var(--bubble-thinking-fg, var(--chat-fg));
+  font-family: var(--chat-font-assistant);
+  font-size: 0.9em;
+  background: var(--bubble-thinking, rgba(53, 132, 228, 0.30));
+}
+
+.chatthinking summary {
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+  list-style-position: inside;
+}
+
+.chatthinking-body {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px solid
+    color-mix(in srgb, var(--bubble-thinking-fg, var(--chat-fg)) 22%, transparent);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.chatthinking-body::-webkit-scrollbar {
+  width: 8px;
+}
+
+.chatthinking-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.chatthinking-body::-webkit-scrollbar-thumb {
+  border-radius: 99px;
+  background: color-mix(
+    in srgb,
+    var(--bubble-thinking-fg, var(--chat-fg)) 38%,
+    transparent
+  );
+}
+
+.chatthinking[hidden] {
+  display: none !important;
+}
+
+/* Semi-transparent white status/notification text never appears in the
+   in-chat or separate avatar transcript. */
+.chatmsg.notice,
+.chatmsg.pending,
+#loading {
+  display: none !important;
+}
+
+.chatmsg.error {
+  background: rgba(160, 32, 42, 0.72);
+}
+
+.chattools {
+  position: absolute;
+  left: 0;
+  right: calc(var(--chat-scrollbar-width) + 4px);
+  bottom: 24px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px;
+  pointer-events: none;
+}
+
+.chattools button {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 99px;
+  background: var(--chat-button-bg, rgba(28, 28, 34, 0.72));
+  color: var(--chat-button-fg, #f4f4f7);
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.chattools .tool-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.chattools button.has-files {
+  box-shadow: inset 0 0 0 1px var(--composer-accent, #3584e4);
+  color: var(--composer-accent, #3584e4);
+}
+
+.chattools button:hover {
+  background: var(--chat-button-bg-hover, rgba(60, 60, 72, 0.9));
+}
+
+.chattools button.active {
+  background: color-mix(
+    in srgb,
+    var(--composer-accent, #3584e4) 42%,
+    transparent
+  );
+  color: var(--composer-accent, #3584e4);
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--composer-accent, #3584e4) 60%, transparent);
+}
+
+.chattokens {
+  margin-left: auto;
+  color: var(--composer-muted, #9a9a9a);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.embed-mode .chattools,
+body.preview-mode .chattools {
+  display: none !important;
+}
+
+.chatmsg .chattext {
+  white-space: pre-wrap;
+}
+
+.chatmsg .chatimages {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.chatmsg .chatimg {
+  display: block;
+  max-width: min(320px, 100%);
+  max-height: 220px;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  object-fit: contain;
+  /* Keep image alpha: transparent pixels reveal the bubble/background
+     instead of being filled with a dark box. */
+  background: transparent;
+}
+
+body.embed-mode .chrome,
+body.embed-mode .grip {
+  display: none;
+}
+
+/* Library preview instances render the model only. */
+body.preview-mode .chatbar,
+body.preview-mode .chatlog,
+body.preview-mode .chrome,
+body.preview-mode .grip {
+  display: none !important;
+}
+
+body.embed-mode .chatbar {
+  display: flex;
+  opacity: 1;
+  transform: none;
+  pointer-events: none;
+  /* The GTK host sends the real height of its composer over the control
+     socket. Keeping the whole viewer bar above that inset keeps the toolbar,
+     hold line and transcript on screen at every window size. */
+  bottom: var(--embed-chat-inset, 54px);
+}
+
+body.embed-mode .chatlog {
+  max-height: 44vh;
+  padding-bottom: 8px;
+  pointer-events: none;
+}
+
+/* Hovering the conversation enables pointer events so its scrollbar and wheel
+   scrolling work, while empty transcript space stays click-through otherwise. */
+body .chatlog.scroll-active {
+  pointer-events: auto;
+}
+
+body.embed-mode .chatform {
+  display: none;
+}
+
+/* Expanded conversation: fill the whole in-chat stage or the whole separate
+   avatar window. The transcript stays transparent so the avatar remains
+   visible behind the messages. */
+body.chat-expanded .chatbar {
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 9;
+  padding: 10px;
+  opacity: 1;
+  transform: none;
+  pointer-events: none;
+}
+
+/* In the separate avatar window the hover chrome (drag bar, pin and close)
+   lives at the top edge. Keep the expanded transcript's own toolbar below it
+   so the close/pin buttons and the chat tools never overlap at phone sizes. */
+body.window-mode.chat-expanded .chatbar {
+  top: 36px;
+  padding-top: 6px;
+}
+
+@media (max-height: 420px) {
+  body.window-mode.chat-expanded .chatbar {
+    top: 32px;
+  }
+}
+
+body.chat-expanded .chatlog {
+  flex: 1 1 auto;
+  height: auto;
+  max-height: none;
+  min-height: 0;
+  padding-bottom: calc(18px + var(--chatbox-space, 54px));
+  border-radius: 0;
+  background: transparent;
+  /* Empty transcript space stays click-through even when expanded. Bubbles
+     and the scrollbar strip opt back in through their own rules. */
+  pointer-events: none;
+}
+
+body.embed-mode.chat-expanded .chatlog {
+  padding-bottom: 8px;
+}
+
+body.chat-expanded .chatform {
+  display: flex;
+  pointer-events: auto;
+  left: 10px;
+  right: calc(var(--chat-scrollbar-width) + 14px);
+  bottom: 10px;
+}
+
+body.chat-expanded .chatgrip {
+  pointer-events: auto;
+}
+
+body.embed-mode.chat-expanded .chatform {
+  display: none;
+}
+
+/* Even when expanded, the GTK composer still floats at the bottom of the
+   stage; the expanded transcript keeps scrolling behind it. */
+body.embed-mode.chat-expanded .chatbar {
+  /* The GTK header floats over the top of the stage. Start the expanded
+     conversation below it so its hold bar can never cover the header. */
+  top: var(--embed-header-inset, 0px);
+  bottom: var(--embed-chat-inset, 54px);
+}
+
+/* Debug-only frame-rate readout. Hidden by default and removed from the UI
+   whenever Debug mode is turned off. */
+.fps-counter {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 12;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(10, 10, 14, 0.72);
+  color: #9fe3ff;
+  font-family: ui-monospace, "DejaVu Sans Mono", monospace;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.3;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.fps-counter[hidden] {
+  display: none !important;
+}
+
+body.embed-mode .fps-counter {
+  top: calc(var(--embed-header-inset, 0px) + 6px);
+}
+
+/* Compact phone-sized layouts. Every floating control must stay reachable
+   even when the window or chat stage is only 320 CSS pixels wide. */
+@media (max-width: 520px) {
+  .chattools {
+    bottom: 23px;
+  }
+
+  .chatbar {
+    left: 6px;
+    right: 6px;
+    gap: 6px;
+  }
+
+  body.chat-expanded .chatbar {
+    padding: 6px;
+  }
+
+  body.chat-expanded .chatform {
+    left: 6px;
+    right: calc(var(--chat-scrollbar-width) + 10px);
+    bottom: 6px;
+  }
+
+  .chatlog {
+    padding-left: 6px;
+    padding-right: 6px;
+  }
+}
+
+@media (max-width: 360px) {
+  .chatbar {
+    left: 4px;
+    right: 4px;
+  }
+
+  .chatbar-tools {
+    gap: 2px;
+  }
+
+  .chatbar-tools button {
+    width: 26px;
+    height: 26px;
+  }
+
+  body.chat-expanded .chatform {
+    right: calc(var(--chat-scrollbar-width) + 6px);
+  }
+
+  /* At phone widths a full-width user bubble starts too close to the left
+     edge for the rewind button's desktop offset. Tuck it a little further
+     into the bubble so the button never clips off-screen. */
+  .chat-rewind {
+    left: -16px;
+  }
+}
+
+@media (max-height: 480px) {
+  body.window-mode .chatbar {
+    bottom: 6px;
+  }
+
+  body.window-mode.chat-hidden .chatbar {
+    bottom: 0;
+  }
+
+  body.chat-expanded .chatbar {
+    padding-top: 6px;
+    padding-bottom: 6px;
+  }
+
+  body.chat-expanded .chatform {
+    bottom: 6px;
+  }
+
+  .chatlog {
+    padding-top: 6px;
+    padding-bottom: calc(6px + var(--chatbox-space, 54px));
+  }
+
+  body.embed-mode .chatlog {
+    padding-bottom: 8px;
+  }
+
+  body.chat-expanded .chatlog {
+    padding-bottom: calc(14px + var(--chatbox-space, 54px));
+  }
+
+  body.embed-mode.chat-expanded .chatlog {
+    padding-bottom: 8px;
+  }
+}
+
+
+
+
+/* The floating chat box mirrors the in-chat GTK composer: a minimal typing
+   area on top, a bottom tool row, and a bottom-right Send button. The
+   separate avatar window omits the in-chat voice activation button. The GTK
+   in-chat composer is the source of truth for shared styling; mirror future
+   visual changes from there in viewer.html, this file and viewer.js. */
+.chatform {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 12px;
+  z-index: 2;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: 4px 8px 5px 8px;
+  border: 1px solid var(--composer-border, #1e1e1e);
+  border-radius: var(--composer-radius, 14px);
+  background: var(--composer-card, #0b0b0b);
+  box-shadow: none;
+  pointer-events: auto;
+}
+
+.chatform:focus-within {
+  border-color: color-mix(
+    in srgb,
+    var(--composer-accent, #3584e4) 70%,
+    transparent
+  );
+  box-shadow: 0 0 0 1px
+    color-mix(in srgb, var(--composer-accent, #3584e4) 35%, transparent);
+}
+
+.chatform input {
+  width: 100%;
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  min-height: 20px;
+  padding: 2px 4px;
+  border: none;
+  outline: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--composer-fg, #f2f2f2);
+  font-family: inherit;
+  font-size: 13px;
+  box-shadow: none;
+  pointer-events: auto;
+}
+
+.chatform input:focus {
+  border-color: transparent;
+  box-shadow: none;
+}
+
+#chatform .chattools {
+  position: static;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  order: 0;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+#chatform .chattools button {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  min-width: 28px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 99px;
+  background: var(--chat-button-bg, rgba(28, 28, 34, 0.72));
+  color: var(--chat-button-fg, #f4f4f7);
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+#chatform .chattools button:hover {
+  background: var(--chat-button-bg-hover, rgba(60, 60, 72, 0.9));
+}
+
+#chatform .chattools .chattokens {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-left: 0;
+  text-align: right;
+  color: var(--composer-muted, #9a9a9a);
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#chatform #chatsend {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  min-width: 34px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  font-family: inherit;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+#chatform #chatsend {
+  background: var(--composer-accent, #3584e4);
+  color: var(--composer-accent-fg, #ffffff);
+}
+
+#chatform #chatsend:hover:not(:disabled) {
+  background: color-mix(
+    in srgb,
+    var(--composer-accent, #3584e4) 86%,
+    white
+  );
+}
+
+.chatform button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+#chatform #chatsend.stop {
+  background: #e03131;
+  color: #ffffff;
+  font-size: 13px;
+}
+
+#chatform #chatsend.stop:hover:not(:disabled) {
+  background: #ee5a5a;
+}
+
+body.chat-expanded .chatform {
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+}
+
+body.embed-mode .chatform {
+  display: none;
+}
+
+body.preview-mode .chatform {
+  display: none !important;
+}
+
+@media (max-width: 520px) {
+  .chatform {
+    left: 6px;
+    right: 6px;
+    bottom: 6px;
+  }
+  body.chat-expanded .chatform {
+    left: 6px;
+    right: 6px;
+    bottom: 6px;
+  }
+  #chatform .chattools button {
+    font-size: 16px;
+  }
+  #chatform .chattools .chattokens {
+    font-size: 14px;
+  }
+}
+
+@media (max-height: 480px) {
+  body.chat-expanded .chatform {
+    bottom: 6px;
+  }
+  body.window-mode .chatbar {
+    bottom: 6px;
+  }
+}
+
+@media (max-width: 280px) {
+  #chatform .chattools {
+    gap: 4px;
+  }
+  #chatform .chattools button {
+    width: 24px;
+    min-width: 24px;
+  }
+  #chatform #chatsend {
+    width: 30px;
+    min-width: 30px;
+  }
+}
+
+
+/* While the Settings tab overlays the in-chat stage, hide the viewer's hold
+   line and chat controls so only the in-chat avatar/transcript shows through. */
+body.settings-tab-open .chatbar-top,
+body.settings-tab-open .chatbar .chatgrip {
+  display: none !important;
+}

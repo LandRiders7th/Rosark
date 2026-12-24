@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rosark
+Comment=Local AI desktop control center for models, tools, MCP, chat and VRM avatars
+Exec=aistack-gtk
+Icon=io.github.rosark.Rosark
+Terminal=false
+Categories=Development;Utility;
+Keywords=ai;llm;aistack;opencode;lmstudio;hermes;locally-uncensored;strata;gpt4all;mcp;chat;vrm;
+StartupWMClass=io.github.rosark.Rosark

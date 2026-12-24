@@ -1,0 +1,8 @@
+{
+  "name": "rosark-vrm-viewer",
+  "productName": "Rosark",
+  "version": "1.0.0",
+  "description": "Transparent VRM avatar renderer for Rosark",
+  "main": "main.js",
+  "private": true
+}

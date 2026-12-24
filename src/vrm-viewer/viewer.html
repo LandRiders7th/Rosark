@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rosark Avatar</title>
+  <link rel="stylesheet" href="style.css?v=20261222a" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./three.module.js",
+        "three/addons/": "./addons/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <svg class="icon-sprite" aria-hidden="true" focusable="false">
+    <symbol id="icon-reset" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="4.2" r="2"/>
+      <path d="M8 6.2v4.3M4.2 7.8h7.6M8 10.5 5.6 14M8 10.5 10.4 14"/>
+    </symbol>
+    <symbol id="icon-clear" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8h5.8l.6-8"/>
+      <path d="M6.8 7v3.6M9.2 7v3.6"/>
+    </symbol>
+    <symbol id="icon-expand" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 2H2v4M10 14h4v-4M14 6V2h-4M2 10v4h4"/>
+    </symbol>
+    <symbol id="icon-collapse" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 6h4V2M14 10h-4v4M10 2v4h4M6 14v-4H2"/>
+    </symbol>
+    <symbol id="icon-hide" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 8s2.4-4 6-4 6 4 6 4-2.4 4-6 4-6-4-6-4z"/>
+      <circle cx="8" cy="8" r="2"/>
+      <path d="M2.5 2.5l11 11"/>
+    </symbol>
+    <symbol id="icon-show" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 8s2.4-4 6-4 6 4 6 4-2.4 4-6 4-6-4-6-4z"/>
+      <circle cx="8" cy="8" r="2"/>
+    </symbol>
+    <symbol id="icon-rewind" viewBox="0 0 16 16" fill="currentColor">
+      <path d="M8.5 4.5v7L3.5 8l5-3.5zM14 4.5v7L9 8l5-3.5z"/>
+    </symbol>
+    <symbol id="icon-build" viewBox="0 0 16 16" fill="currentColor" stroke="none">
+      <path d="M4.33 5.09 11.83 13.79 12.97 12.81 5.47 4.11z"/>
+      <path d="M7.84 3.14 6.36 1.66 1.96 6.06 3.44 7.54z"/>
+      <path transform="translate(-0.5 0.4) translate(8 8) scale(0.82) translate(-8 -8)" d="M10.8 2.4a3.2 3.2 0 0 0-3.9 4.2L2.6 10.9a1.4 1.4 0 0 0 2 2l4.3-4.3a3.2 3.2 0 0 0 4.2-3.9l-2 2-1.8-.3-.3-1.8 2-2z"/>
+    </symbol>
+    <symbol id="icon-conversation" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 4.5h11v5a1.5 1.5 0 0 1-1.5 1.5h-7a1.5 1.5 0 0 1-1.5-1.5z"/>
+      <path d="M5 7v2"/>
+      <path d="M11 7v2"/>
+      <path d="M2.5 13.5h11"/>
+    </symbol>
+    <symbol id="icon-attach" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M10.8 4.6 5.9 9.5a1.5 1.5 0 0 0 2.1 2.1l5-5a3 3 0 0 0-4.2-4.2l-5 5a4.5 4.5 0 0 0 6.4 6.4l4.2-4.2"/>
+    </symbol>
+    <symbol id="icon-send" viewBox="0 0 16 16" fill="currentColor">
+      <path d="M1.7 7.3 13.9 1.8c.6-.3 1.2.3.9.9l-5.5 12.2c-.3.6-1.2.5-1.4-.1L6.7 9.3 2.3 8.7c-.6-.1-.9-.9-.6-1.4z"/>
+    </symbol>
+    <symbol id="icon-stop" viewBox="0 0 16 16" fill="currentColor">
+      <rect x="3.5" y="3.5" width="9" height="9" rx="1.4"/>
+    </symbol>
+  </svg>
+  <canvas id="view"></canvas>
+  <div id="frontlayers" class="front-layers" aria-hidden="true"></div>
+  <div id="loading">Loading avatar…</div>
+  <div id="error" hidden></div>
+  <div id="fps" class="fps-counter" hidden aria-hidden="true"></div>
+
+  <div id="chrome" class="chrome">
+    <div class="dragbar"></div>
+    <div class="buttons">
+      <button id="pin" title="Always on top" aria-label="Always on top">●</button>
+      <button id="close" title="Close avatar" aria-label="Close">✕</button>
+    </div>
+  </div>
+  <div id="grip" class="grip" title="Resize"></div>
+
+  <div id="chatbar" class="chatbar">
+    <div id="chatbar-top" class="chatbar-top">
+      <div id="chatgrip" class="chatgrip" title="Click and drag to expand the chat box"></div>
+      <div id="chatbar-tools" class="chatbar-tools">
+        <button id="chatreset" type="button" title="Reset view (0)" aria-label="Reset view" aria-keyshortcuts="0"><svg class="tool-icon" aria-hidden="true"><use href="#icon-reset"></use></svg></button>
+        <button id="chatclear" type="button" title="Clear chat" aria-label="Clear chat"><svg class="tool-icon" aria-hidden="true"><use href="#icon-clear"></use></svg></button>
+        <button id="chatexpand" type="button" title="Expand conversation to fill the stage" aria-label="Expand conversation"><svg class="tool-icon" aria-hidden="true"><use href="#icon-expand"></use></svg></button>
+        <button id="chathide" type="button" title="Hide conversation" aria-label="Hide conversation"><svg class="tool-icon" aria-hidden="true"><use href="#icon-hide"></use></svg></button>
+      </div>
+    </div>
+    <div id="chatlog" class="chatlog" aria-live="polite" hidden></div>
+    <form id="chatform" class="chatform" autocomplete="off">
+      <input
+        id="chatinput"
+        type="text"
+        placeholder="Ask anything…   Ctrl+Enter to send"
+        aria-label="Message"
+      />
+      <div id="chattools" class="chattools">
+        <button id="chatbuild" type="button" title="Build mode — plan, edit and run tools in this conversation" aria-label="Build mode" aria-pressed="false"><svg class="tool-icon" aria-hidden="true"><use href="#icon-build"></use></svg></button>
+        <button id="chatfile" type="button" title="Attach images or files to your next message" aria-label="Add file"><svg class="tool-icon" aria-hidden="true"><use href="#icon-attach"></use></svg></button>
+        <span id="chattokens" class="chattokens" title="Total prompt and completion tokens used in this conversation">Tokens used: 0</span>
+        <button id="chatsend" type="submit" title="Send the message (Ctrl+Enter)" aria-label="Send"><svg class="tool-icon" aria-hidden="true"><use href="#icon-send"></use></svg></button>
+      </div>
+    </form>
+  </div>
+
+  <script type="module" src="viewer.js?v=20261222a"></script>
+</body>
+</html>

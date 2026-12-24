@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rosark (terminal)
+Comment=Terminal companion for Rosark
+Exec=aistack menu
+Icon=utilities-terminal
+Terminal=true
+Categories=Development;Utility;
+Keywords=ai;llm;aistack;opencode;lmstudio;hermes;locally-uncensored;strata;gpt4all;mcp;cli;
+Hidden=true

@@ -1,0 +1,805 @@
+#!/usr/bin/env python3
+"""aistack-tray — system-tray helper for Rosark.
+
+Runs in its own GTK3 process and talks to the GTK4 main app over the session
+bus via `gapplication action`. The tray icon mirrors the in-chat voice meter,
+so the microphone level is visible without opening the window.
+"""
+
+import fcntl
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+
+import cairo
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import (  # noqa: E402
+    Gdk,
+    GdkPixbuf,
+    GLib,
+    Gtk,
+    Pango,
+    PangoCairo,
+)
+
+APP_ID = "io.github.rosark.Rosark"
+HOME = os.path.expanduser("~")
+# Resolve program files from the real script location (repo src/) first so a
+# symlinked ~/.local/bin entry still finds the repo, then fall back to the
+# classic ~/.local install.
+_SRC_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_REPO_ROOT = os.path.dirname(_SRC_ROOT)
+_SYSTEM_PREFIX = os.path.join(HOME, ".local")
+
+
+def _repo_or_installed(relative, fallback):
+    candidate = os.path.join(_SRC_ROOT, relative)
+    if os.path.exists(candidate):
+        return candidate
+    return fallback
+
+
+AISTACK = _repo_or_installed("aistack/aistack", os.path.join(_SYSTEM_PREFIX, "bin/aistack"))
+GTK_APP = _repo_or_installed("aistack-gtk/aistack-gtk", os.path.join(_SYSTEM_PREFIX, "bin/aistack-gtk"))
+CONFIG_FILE = os.path.join(HOME, ".config/aistack/config.json")
+ICON_PATH = os.path.join(
+    os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")),
+    "aistack",
+    "rosark-tray.png",
+)
+if not os.path.exists(ICON_PATH):
+    _icon = os.path.join(_REPO_ROOT, "share/icons/hicolor/64x64/apps/rosark-tray.png")
+    if os.path.exists(_icon):
+        ICON_PATH = _icon
+    else:
+        ICON_PATH = os.path.join(_SYSTEM_PREFIX, "share/aistack/rosark-tray.png")
+DESKTOP_FILE = os.path.join(
+    HOME, ".local/share/applications/io.github.rosark.Rosark.desktop"
+)
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "aistack")
+MIC_STATE_PATH = os.path.join(STATE_DIR, "mic-meter.json")
+LOCK_PATH = os.path.join(STATE_DIR, "tray.lock")
+
+_lock_handle = None
+
+
+def read_json(path, fallback):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return fallback
+
+
+def meter_rgb(value):
+    text = str(value or "").strip().lstrip("#")
+    try:
+        if len(text) == 3:
+            text = "".join(char * 2 for char in text)
+        return tuple(int(text[index : index + 2], 16) / 255.0 for index in (0, 2, 4))
+    except (TypeError, ValueError):
+        return (0.96, 0.77, 0.26)
+
+
+def normalized_hex(value, fallback=""):
+    text = str(value or "").strip()
+    if len(text) == 4 and text.startswith("#"):
+        text = "#" + "".join(char * 2 for char in text[1:])
+    if len(text) == 7 and text.startswith("#"):
+        try:
+            int(text[1:], 16)
+            return text.lower()
+        except ValueError:
+            pass
+    return fallback
+
+
+def contrast_hex(value, fallback="#ffffff"):
+    text = normalized_hex(value)
+    if not text:
+        return fallback
+    r, g, b = (int(text[index : index + 2], 16) / 255.0 for index in (1, 3, 5))
+    luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    return "#111111" if luminance > 0.55 else "#ffffff"
+
+
+def mic_meter_state():
+    """Read the meter snapshot published by the GTK chat window."""
+    data = read_json(MIC_STATE_PATH, {})
+    fresh = bool(data) and time.time() - float(data.get("ts") or 0) <= 2.0
+    config = read_json(CONFIG_FILE, {})
+    color = str(
+        (data.get("color") if fresh else config.get("mic_meter_color"))
+        or "#f5c542"
+    )
+    try:
+        brightness = int(
+            (data.get("brightness") if fresh else config.get("mic_meter_brightness", 100))
+            or 0
+        )
+    except (TypeError, ValueError):
+        brightness = 100
+    brightness = max(0, min(100, brightness)) / 100.0
+    try:
+        if fresh:
+            opacity = int(data.get("opacity") or 0)
+        else:
+            opacity = 100 - int(config.get("mic_meter_transparency", 0) or 0)
+    except (TypeError, ValueError):
+        opacity = 100
+    opacity = max(0, min(100, opacity)) / 100.0
+    try:
+        level = float(data.get("level") or 0.0) if fresh else 0.0
+    except (TypeError, ValueError):
+        level = 0.0
+    listening = bool(data.get("listening")) and fresh
+    enabled = (
+        bool(data.get("enabled"))
+        if fresh and "enabled" in data
+        else bool(config.get("voice_input"))
+    )
+    # The solid backdrop is only shown for the short wake-name activation
+    # window; without a fresh GTK snapshot there is no activation.
+    wake = bool(data.get("wake")) if fresh and "wake" in data else False
+    try:
+        tokens = int(data.get("tokens") or 0) if fresh else 0
+    except (TypeError, ValueError):
+        tokens = 0
+    tokens_active = (
+        bool(data.get("tokens_active"))
+        if fresh and "tokens_active" in data
+        else False
+    )
+    show_tokens = (
+        bool(data.get("show_tokens"))
+        if fresh and "show_tokens" in data
+        else bool(config.get("show_tokens_in_voice_button"))
+    )
+    chatbox_visible = (
+        bool(data.get("chatbox_visible", True))
+        if fresh and "chatbox_visible" in data
+        else True
+    )
+    response_flash = (
+        bool(data.get("response_flash"))
+        if fresh and "response_flash" in data
+        else False
+    )
+    config_flash = ""
+    if config.get("flash_icon_match_bubble"):
+        config_flash = normalized_hex(config.get("chat_bubble_assistant"))
+        if not config_flash:
+            theme = str(config.get("theme") or "system")
+            if theme == "custom":
+                dark = bool(config.get("custom_dark", True))
+            else:
+                dark = theme != "light"
+            config_flash = "#292933" if not dark else "#f2f2f5"
+    if not config_flash:
+        config_flash = normalized_hex(config.get("progress_color")) or "#3584e4"
+    flash_color = (
+        normalized_hex(data.get("flash_color")) if fresh else ""
+    ) or config_flash
+    flash_dot_color = (
+        normalized_hex(data.get("flash_dot_color")) if fresh else ""
+    ) or contrast_hex(flash_color)
+    return (
+        max(0.0, min(1.0, level)) if listening else 0.0,
+        color,
+        brightness,
+        enabled,
+        bool(enabled and wake),
+        opacity,
+        max(0, tokens),
+        tokens_active,
+        show_tokens,
+        chatbox_visible,
+        response_flash,
+        flash_color,
+        flash_dot_color,
+    )
+
+
+_BASE_ICON = None
+_BASE_ICON_SCALED = None
+_BASE_ICON_SIZE = 0
+
+
+def main_program_icon_name():
+    """Return the Icon= value used by the main Rosark desktop entry."""
+    try:
+        with open(DESKTOP_FILE, "r", encoding="utf-8") as handle:
+            for line in handle:
+                text = line.strip()
+                if text.startswith("Icon="):
+                    value = text.split("=", 1)[1].strip()
+                    if value:
+                        return value
+    except OSError:
+        pass
+    return "utilities-terminal"
+
+
+def base_icon():
+    """Load the main program icon once for compositing into the tray."""
+    global _BASE_ICON
+    if _BASE_ICON is None:
+        name = main_program_icon_name()
+        icon_path = os.path.expanduser(name)
+        pixbuf = None
+        if os.path.isabs(icon_path):
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    icon_path, 256, 256, True
+                )
+            except (GLib.Error, TypeError):
+                pixbuf = None
+        if pixbuf is None:
+            try:
+                theme = Gtk.IconTheme.get_default()
+                info = theme.lookup_icon(
+                    name, 256, Gtk.IconLookupFlags.FORCE_SIZE
+                )
+                if info is not None:
+                    loaded = info.load_icon()
+                    if loaded is not None:
+                        if loaded.get_width() != 256 or loaded.get_height() != 256:
+                            loaded = loaded.scale_simple(
+                                256, 256, GdkPixbuf.InterpType.BILINEAR
+                            )
+                        pixbuf = loaded
+            except (GLib.Error, TypeError, AttributeError):
+                pixbuf = None
+        if pixbuf is None:
+            try:
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    ICON_PATH, 256, 256, True
+                )
+            except (GLib.Error, TypeError):
+                pixbuf = None
+        _BASE_ICON = pixbuf or False
+    return _BASE_ICON or None
+
+
+def scaled_base_icon(icon_size):
+    global _BASE_ICON_SCALED, _BASE_ICON_SIZE
+    if _BASE_ICON_SCALED is not None and _BASE_ICON_SIZE == icon_size:
+        return _BASE_ICON_SCALED
+    pixbuf = base_icon()
+    if pixbuf is None:
+        return None
+    _BASE_ICON_SCALED = pixbuf.scale_simple(
+        icon_size,
+        icon_size,
+        GdkPixbuf.InterpType.BILINEAR,
+    )
+    _BASE_ICON_SIZE = icon_size
+    return _BASE_ICON_SCALED
+
+
+def rounded_rect(cr, x, y, width, height, radius):
+    cr.new_sub_path()
+    cr.arc(x + width - radius, y + radius, radius, -math.pi / 2.0, 0)
+    cr.arc(x + width - radius, y + height - radius, radius, 0, math.pi / 2.0)
+    cr.arc(x + radius, y + height - radius, radius, math.pi / 2.0, math.pi)
+    cr.arc(x + radius, y + radius, radius, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def draw_fallback_icon(cr, size):
+    """Paint the default program icon when the PNG asset is unavailable."""
+    cr.set_source_rgba(0.208, 0.518, 0.894, 1.0)
+    rounded_rect(cr, size * 0.10, size * 0.10, size * 0.80, size * 0.80, size * 0.18)
+    cr.fill()
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
+    bar_w = size * 0.42
+    bar_h = size * 0.11
+    x = (size - bar_w) / 2.0
+    for index in range(3):
+        y = size * 0.34 + index * (bar_h + size * 0.06)
+        rounded_rect(cr, x, y, bar_w, bar_h, bar_h / 2.0)
+        cr.fill()
+
+
+def format_token_count(value):
+    number = max(0, int(value or 0))
+    if number < 10000:
+        return str(number)
+    if number < 1_000_000:
+        text = f"{number / 1000.0:.1f}".rstrip("0").rstrip(".")
+        return text + "k"
+    text = f"{number / 1_000_000.0:.1f}".rstrip("0").rstrip(".")
+    return text + "M"
+
+
+def draw_message_bubble_icon(
+    cr, cx, cy, canvas, fill_color, dot_color, alpha=1.0
+):
+    """Draw the flashing reply bubble shared by the voice button and tray."""
+    width = max(10.0, float(canvas) * 0.54)
+    height = width * 0.76
+    x = cx - width / 2.0
+    y = cy - height / 2.0 - width * 0.04
+    radius = max(2.0, width * 0.18)
+    fr, fg, fb = meter_rgb(fill_color)
+    cr.set_source_rgba(fr, fg, fb, alpha)
+    cr.new_sub_path()
+    cr.arc(x + width - radius, y + radius, radius, -math.pi / 2.0, 0)
+    cr.arc(x + width - radius, y + height - radius, radius, 0, math.pi / 2.0)
+    cr.arc(x + radius, y + height - radius, radius, math.pi / 2.0, math.pi)
+    cr.arc(x + radius, y + radius, radius, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+    cr.fill()
+    tail = max(2.0, width * 0.20)
+    cr.move_to(x + width * 0.22, y + height - 0.5)
+    cr.line_to(x + width * 0.12, y + height + tail)
+    cr.line_to(x + width * 0.42, y + height - 0.5)
+    cr.close_path()
+    cr.fill()
+    dot = max(0.8, width * 0.065)
+    dr, dg, db = meter_rgb(dot_color)
+    cr.set_source_rgba(dr, dg, db, min(1.0, alpha + 0.15))
+    for offset in (-0.24, 0.0, 0.24):
+        cr.arc(cx + width * offset, y + height / 2.0, dot, 0, 2 * math.pi)
+        cr.fill()
+
+
+def draw_fitted_text(cr, text, cx, cy, max_width, max_height, max_size=28.0):
+    layout = PangoCairo.create_layout(cr)
+    layout.set_text(str(text), -1)
+    width = height = 0
+    font_size = float(max_size)
+    while font_size >= 7.0:
+        desc = Pango.FontDescription()
+        desc.set_family("Cantarell")
+        desc.set_weight(Pango.Weight.BOLD)
+        desc.set_size(int(round(font_size * Pango.SCALE)))
+        layout.set_font_description(desc)
+        width, height = layout.get_pixel_size()
+        if width <= max_width and height <= max_height:
+            break
+        font_size -= 0.5
+    cr.set_source_rgba(1.0, 1.0, 1.0, 1.0)
+    cr.move_to(cx - width / 2.0, cy - height / 2.0)
+    PangoCairo.show_layout(cr, layout)
+
+
+def draw_tray_surface(
+    level,
+    color,
+    brightness,
+    enabled=True,
+    solid=False,
+    opacity=1.0,
+    size=96,
+    tokens=0,
+    tokens_active=False,
+    show_tokens=False,
+    chatbox_visible=True,
+    response_flash=False,
+    flash_phase=False,
+    flash_color="#3584e4",
+    flash_dot_color="#ffffff",
+):
+    """Draw the app icon with the voice meter ringing it.
+
+    When voice input is disabled the icon is drawn on its own. The color's
+    transparency is adjustable from its picker. Flash and token badges sit
+    directly on the transparent icon with no coloured plate behind them.
+    """
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+    cr = cairo.Context(surface)
+    cr.set_source_rgba(0, 0, 0, 0)
+    cr.paint()
+
+    r, g, b = meter_rgb(color)
+    active = min(1.0, level * (0.35 + 0.65 * brightness))
+    wr = min(1.0, r + (1.0 - r) * brightness * 0.45)
+    wg = min(1.0, g + (1.0 - g) * brightness * 0.45)
+    wb = min(1.0, b + (1.0 - b) * brightness * 0.45)
+    cx = cy = size / 2.0
+    line = max(2.5, size * 0.055)
+    radius = size / 2.0 - line / 2.0 - 1.0
+    opacity = max(0.0, min(1.0, opacity))
+
+    inset = size * 0.16
+    icon_size = int(size - inset * 2)
+    if response_flash:
+        alpha = 1.0 if flash_phase else 0.28
+        draw_message_bubble_icon(
+            cr,
+            cx,
+            cy,
+            icon_size,
+            flash_color,
+            flash_dot_color,
+            alpha,
+        )
+    elif show_tokens and tokens_active and not chatbox_visible:
+        draw_fitted_text(
+            cr,
+            format_token_count(tokens),
+            cx,
+            cy,
+            icon_size * 0.70,
+            icon_size * 0.54,
+            max_size=size * 0.31,
+        )
+    else:
+        pixbuf = scaled_base_icon(icon_size)
+        if pixbuf is not None:
+            Gdk.cairo_set_source_pixbuf(cr, pixbuf, inset, inset)
+            cr.paint()
+        else:
+            draw_fallback_icon(cr, size)
+
+    if not enabled:
+        return surface
+
+    # Only the active portion of the outer ring is painted, in the same solid
+    # hue as the wake fill; nothing sits behind the icon when idle.
+    if active > 0.01:
+        start = -math.pi / 2.0
+        end = start + 2 * math.pi * active
+        cr.set_source_rgba(wr, wg, wb, (0.80 + 0.20 * brightness) * opacity)
+        cr.set_line_width(line)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.arc(cx, cy, radius, start, end)
+        cr.stroke()
+        # Bright head makes the live level easy to read at panel size.
+        cr.set_source_rgba(wr, wg, wb, 1.0 * opacity)
+        cr.arc(
+            cx + math.cos(end) * radius,
+            cy + math.sin(end) * radius,
+            max(1.5, line * 0.55),
+            0,
+            2 * math.pi,
+        )
+        cr.fill()
+
+    return surface
+
+
+def tray_pixbuf(
+    level,
+    color,
+    brightness,
+    enabled=True,
+    solid=False,
+    opacity=1.0,
+    size=96,
+    tokens=0,
+    tokens_active=False,
+    show_tokens=False,
+    chatbox_visible=True,
+    response_flash=False,
+    flash_phase=False,
+    flash_color="#3584e4",
+    flash_dot_color="#ffffff",
+):
+    surface = draw_tray_surface(
+        level,
+        color,
+        brightness,
+        enabled=enabled,
+        solid=solid,
+        opacity=opacity,
+        size=size,
+        tokens=tokens,
+        tokens_active=tokens_active,
+        show_tokens=show_tokens,
+        chatbox_visible=chatbox_visible,
+        response_flash=response_flash,
+        flash_phase=flash_phase,
+        flash_color=flash_color,
+        flash_dot_color=flash_dot_color,
+    )
+    return Gdk.pixbuf_get_from_surface(surface, 0, 0, size, size)
+
+
+def single_instance():
+    global _lock_handle
+    os.makedirs(STATE_DIR, exist_ok=True)
+    handle = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    handle.write(str(os.getpid()))
+    handle.flush()
+    _lock_handle = handle
+    return True
+
+
+def run_cli(args, timeout=60):
+    try:
+        return subprocess.run(
+            [AISTACK, *args], capture_output=True, text=True, timeout=timeout
+        )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def app_action(action):
+    """Tell the main app to show/hide/quit; launch it if it is not running."""
+
+    def launch():
+        try:
+            subprocess.Popen(
+                [GTK_APP],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def work():
+        try:
+            rc = subprocess.run(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    APP_ID,
+                    "--object-path",
+                    "/" + APP_ID.replace(".", "/"),
+                    "--method",
+                    "org.gtk.Actions.Activate",
+                    action,
+                    "[]",
+                    "{}",
+                ],
+                capture_output=True,
+                timeout=10,
+            ).returncode
+        except Exception:  # noqa: BLE001
+            rc = 1
+        if rc != 0:
+            if action in ("show", "toggle"):
+                launch()
+            elif action.startswith("avatar-"):
+                mode = action.split("-", 1)[1]
+                if mode == "window":
+                    mode = "desktop"
+                if mode in ("off", "chat", "desktop"):
+                    run_cli(["config", "set", "avatar_mode", mode])
+                    launch()
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def run_stack(*args):
+    threading.Thread(target=run_cli, args=(list(args),), daemon=True).start()
+
+
+def main():
+    if not single_instance():
+        return 0
+
+    meter_state = {"key": None}
+    icon = Gtk.StatusIcon()
+    icon.set_tooltip_text("Rosark")
+    icon.set_visible(True)
+
+    def render_meter(force=False):
+        (
+            level,
+            color,
+            brightness,
+            enabled,
+            solid,
+            opacity,
+            tokens,
+            tokens_active,
+            show_tokens,
+            chatbox_visible,
+            response_flash,
+            flash_color,
+            flash_dot_color,
+        ) = mic_meter_state()
+        quantized = round(level * 50) / 50.0
+        flash_phase = bool(
+            response_flash and ((time.monotonic() % 0.6) < 0.3)
+        )
+        key = (
+            quantized,
+            color,
+            round(brightness, 2),
+            enabled,
+            solid,
+            round(opacity, 2),
+            tokens,
+            tokens_active,
+            show_tokens,
+            chatbox_visible,
+            response_flash,
+            flash_phase,
+            flash_color,
+            flash_dot_color,
+        )
+        if not force and key == meter_state["key"]:
+            return True
+        meter_state["key"] = key
+        try:
+            icon.set_from_pixbuf(
+                tray_pixbuf(
+                    quantized,
+                    color,
+                    brightness,
+                    enabled,
+                    solid,
+                    opacity,
+                    tokens=tokens,
+                    tokens_active=tokens_active,
+                    show_tokens=show_tokens,
+                    chatbox_visible=chatbox_visible,
+                    response_flash=response_flash,
+                    flash_phase=flash_phase,
+                    flash_color=flash_color,
+                    flash_dot_color=flash_dot_color,
+                )
+            )
+        except (cairo.Error, TypeError):
+            pass
+        return True
+
+    # The default program icon stays recognisable; the meter rings it and
+    # brightens with the voice so the level is readable at panel size.
+    (
+        level,
+        color,
+        brightness,
+        enabled,
+        solid,
+        opacity,
+        tokens,
+        tokens_active,
+        show_tokens,
+        chatbox_visible,
+        response_flash,
+        flash_color,
+        flash_dot_color,
+    ) = mic_meter_state()
+    try:
+        icon.set_from_pixbuf(
+            tray_pixbuf(
+                level,
+                color,
+                brightness,
+                enabled,
+                solid,
+                opacity,
+                tokens=tokens,
+                tokens_active=tokens_active,
+                show_tokens=show_tokens,
+                chatbox_visible=chatbox_visible,
+                response_flash=response_flash,
+                flash_phase=bool(
+                    response_flash and ((time.monotonic() % 0.6) < 0.3)
+                ),
+                flash_color=flash_color,
+                flash_dot_color=flash_dot_color,
+            )
+        )
+    except (cairo.Error, TypeError):
+        pass
+    GLib.timeout_add(60, render_meter)
+
+    menu = Gtk.Menu()
+
+    settings_item = Gtk.MenuItem(label="Settings")
+    settings_item.connect("activate", lambda _w: app_action("settings"))
+    menu.append(settings_item)
+
+    # Avatar display chooser, mirroring Settings → Avatar → Display.
+    display_item = Gtk.MenuItem(label="Display avatar options")
+    display_menu = Gtk.Menu()
+    result = run_cli(["config", "get", "avatar_mode"])
+    current_mode = result.stdout.strip() if result and result.stdout else ""
+    if current_mode == "window":
+        current_mode = "desktop"
+    if current_mode not in ("off", "chat", "desktop"):
+        legacy = run_cli(["config", "get", "avatar_in_chat"])
+        current_mode = (
+            "chat" if legacy and legacy.stdout.strip() == "true" else "off"
+        )
+    first_radio = None
+    for label, mode in (
+        ("Off", "off"),
+        ("In chat", "chat"),
+        ("Desktop", "desktop"),
+    ):
+        if first_radio is None:
+            radio = Gtk.RadioMenuItem.new_with_label(None, label)
+            first_radio = radio
+        else:
+            radio = Gtk.RadioMenuItem.new_with_label_from_widget(first_radio, label)
+        if mode == current_mode:
+            radio.set_active(True)
+        radio.connect(
+            "toggled",
+            lambda w, m=mode: w.get_active() and app_action("avatar-" + m),
+        )
+        display_menu.append(radio)
+    display_item.set_submenu(display_menu)
+    menu.append(display_item)
+
+    # Voice input switch, mirroring Settings → Chat → Voice input.
+    voice_item = Gtk.CheckMenuItem(label="Voice input")
+    voice_guard = {"setting": False}
+
+    def live_voice_enabled():
+        data = read_json(MIC_STATE_PATH, {})
+        if (
+            data
+            and time.time() - float(data.get("ts") or 0) <= 2.0
+            and "enabled" in data
+        ):
+            return bool(data.get("enabled"))
+        return bool(read_json(CONFIG_FILE, {}).get("voice_input"))
+
+    def refresh_voice_item():
+        if voice_guard["setting"]:
+            return
+        want = live_voice_enabled()
+        if bool(voice_item.get_active()) != want:
+            voice_guard["setting"] = True
+            voice_item.set_active(want)
+            voice_guard["setting"] = False
+
+    def toggle_voice(item):
+        if voice_guard["setting"]:
+            return
+        enabled = bool(item.get_active())
+        run_stack(
+            "config", "set", "voice_input", "true" if enabled else "false"
+        )
+        app_action("voice-input-on" if enabled else "voice-input-off")
+
+    voice_item.set_active(live_voice_enabled())
+    voice_item.connect("toggled", toggle_voice)
+    menu.append(voice_item)
+
+    menu.append(Gtk.SeparatorMenuItem())
+    # Login and tray preferences stay in Settings → Preferences.
+
+    quit_item = Gtk.MenuItem(label="Quit Rosark")
+    quit_item.connect("activate", lambda _w: (app_action("quit"), Gtk.main_quit()))
+    menu.append(quit_item)
+
+    menu.show_all()
+
+    def popup_menu(item, button, activate_time):
+        refresh_voice_item()
+        menu.popup(
+            None,
+            None,
+            Gtk.StatusIcon.position_menu,
+            item,
+            button,
+            activate_time,
+        )
+
+    icon.connect("popup-menu", popup_menu)
+    icon.connect("activate", lambda *_a: app_action("toggle"))
+
+    # If the app is not running, still allow the tray to show it.  The icon
+    # itself is enough; the menu items above work regardless.
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

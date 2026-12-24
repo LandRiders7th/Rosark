@@ -1,0 +1,2753 @@
+#!/usr/bin/env bash
+# aistack — terminal companion for Rosark.
+# Mirrors the GTK version's usable sections (status, models, chat, sessions,
+# MCP tools, endpoints/API profiles, preferences, tuning, services, logs,
+# diagnostics and factory reset) without exposing GUI-only visual features
+# (VRM avatar/voice, themes, frame layers, Spout2).
+#
+#   aistack status              unified status of all supported backends
+#   aistack models              loaded/available models, endpoints, API profiles
+#   aistack ask|chat            headless / interactive CLI chat
+#   aistack sessions ...        list/continue/new/import/export/fork/merge/rename
+#   aistack mcp ...             list/add/enable/disable/remove/detect/tools
+#   aistack endpoints ...       show/edit local endpoints and tokens
+#   aistack api ...             manage API source, profiles and model discovery
+#   aistack prefs ...           CLI-usable chat/model preferences
+#   aistack tuning ...          model tuning view/recommend/apply
+#   aistack services ...        start/stop/restart/open/close apps & services
+#   aistack logs / doctor       logs, health and diagnostics
+#   aistack reset               factory reset with confirmation
+#   aistack menu                sectioned whiptail menu matching the GTK app
+#
+set -uo pipefail
+
+VERSION="1.0"
+# Program files live in this repo's src/ folder next to this script. Resolve
+# from the real script location first (so a symlinked entry still finds the
+# repo), then fall back to the classic ~/.local install.
+_REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+_SYSTEM_PREFIX="$HOME/.local"
+LM_HOST="${LM_HOST:-127.0.0.1}"
+LM_PORT="${LM_PORT:-1111}"
+HERMES_HOST="${HERMES_HOST:-127.0.0.1}"
+HERMES_PORT="${HERMES_PORT:-18434}"
+HERMES_PROFILE="${HERMES_PROFILE:-default}"
+HERMES_KEY_FILE="${HERMES_KEY_FILE:-$HOME/.hermes/runtimes/llamacpp/.api_key}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/aistack"
+LM_MODELS_CACHE="$STATE_DIR/lmstudio-models.json"
+OPENCODE_LOG="$HOME/.local/share/opencode/log/opencode.log"
+CONFIG_DIR="$HOME/.config/aistack"
+CONFIG_FILE="$CONFIG_DIR/config.json"
+AUTOSTART_FILE="$HOME/.config/autostart/aistack.desktop"
+TRAY_BIN="$_REPO_DIR/aistack-tray/aistack-tray"
+[[ -x "$TRAY_BIN" ]] || TRAY_BIN="$_SYSTEM_PREFIX/bin/aistack-tray"
+mkdir -p "$STATE_DIR" "$CONFIG_DIR" 2>/dev/null
+[[ -f "$CONFIG_FILE" ]] || printf '%s\n' '{"minimize_to_tray":true,"autostart":false,"default_task":"auto","temperature":0.7,"max_tokens":8192}' >"$CONFIG_FILE"
+
+ALL=(opencode lmstudio hermes)
+GUI_APPS=(aistack opencode lmstudio hermes)
+
+# ── colors ────────────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+  R=$'\e[0m'; B=$'\e[1m'; D=$'\e[2m'
+  GRN=$'\e[32m'; RED=$'\e[31m'; YEL=$'\e[33m'; BLU=$'\e[34m'; CYN=$'\e[36m'
+else
+  R=""; B=""; D=""; GRN=""; RED=""; YEL=""; BLU=""; CYN=""
+fi
+
+say()  { printf '%s\n' "$*"; }
+info() { printf '%s→%s %s\n' "$BLU" "$R" "$*"; }
+ok()   { printf '%s✓%s %s\n' "$GRN" "$R" "$*"; }
+warn() { printf '%s!%s %s\n' "$YEL" "$R" "$*"; }
+err()  { printf '%s✗%s %s\n' "$RED" "$R" "$*" >&2; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+gtk_bin() {
+  local gtk="${AISTACK_GTK:-$_REPO_DIR/aistack-gtk/aistack-gtk}"
+  [[ -x "$gtk" ]] || gtk="$_SYSTEM_PREFIX/bin/aistack-gtk"
+  [[ -x "$gtk" ]] || return 1
+  printf '%s' "$gtk"
+}
+
+parse_bool() {
+  case "${1,,}" in
+    1|true|yes|on|enabled) printf 'true' ;;
+    0|false|no|off|disabled) printf 'false' ;;
+    *) return 1 ;;
+  esac
+}
+
+config_set_json() {
+  local key="$1" value="$2" tmp
+  tmp=$(mktemp) || return 1
+  if jq --arg k "$key" --argjson v "$value" '.[$k] = $v' "$CONFIG_FILE" >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$CONFIG_FILE"
+    return 0
+  fi
+  rm -f "$tmp"
+  err "invalid JSON value for $key: $value"
+  return 1
+}
+
+config_set_string() {
+  local key="$1" value="$2" tmp
+  tmp=$(mktemp) || return 1
+  if jq --arg k "$key" --arg v "$value" '.[$k] = $v' "$CONFIG_FILE" >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$CONFIG_FILE"
+    return 0
+  fi
+  rm -f "$tmp"
+  err "could not update $key"
+  return 1
+}
+
+config_delete() {
+  local key="$1" tmp
+  tmp=$(mktemp) || return 1
+  if jq --arg k "$key" 'del(.[$k])' "$CONFIG_FILE" >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$CONFIG_FILE"
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+json_error() {
+  [[ -n "${1:-}" ]] && printf '%s
+' "$1" >&2
+}
+
+# ── config / endpoint helpers ──────────────────────────────────────────────
+cfg_get() {
+  local key="$1" default="${2:-}" value
+  if [[ ! -r "$CONFIG_FILE" ]]; then printf '%s' "$default"; return 0; fi
+  value=$(jq -r --arg k "$key" --arg d "$default" '
+    if has($k) and .[$k] != null then
+      .[$k] | if type == "string" then . elif type == "boolean" or type == "number" then tostring else tojson end
+    else $d end' "$CONFIG_FILE" 2>/dev/null)
+  printf '%s' "${value:-$default}"
+}
+
+trim_api_url() {
+  local u="$1"
+  u="${u%/}"; u="${u%/chat/completions}"; u="${u%/}"
+  printf '%s' "$u"
+}
+
+lu_api_base() {
+  local u; u=$(cfg_get lu_api_base "http://127.0.0.1:8129/v1")
+  trim_api_url "${u:-http://127.0.0.1:8129/v1}"
+}
+
+strata_api_base() {
+  local u; u=$(cfg_get strata_api_base "http://127.0.0.1:8791/v1")
+  trim_api_url "${u:-http://127.0.0.1:8791/v1}"
+}
+
+strata_host_base() {
+  local b; b=$(strata_api_base)
+  printf '%s' "${b%/v1}"
+}
+
+strata_api_key() {
+  local key
+  key=$(cfg_get strata_api_key "")
+  if [[ -z "$key" && -r "$HOME/.strata/data/state.json" ]]; then
+    key=$(jq -r '.serving.apiKey // empty' "$HOME/.strata/data/state.json" 2>/dev/null)
+  fi
+  printf '%s' "$key"
+}
+
+gpt4all_api_base() {
+  local u; u=$(cfg_get gpt4all_api_base "${GPT4ALL_API_BASE:-http://127.0.0.1:4891/v1}")
+  trim_api_url "${u:-http://127.0.0.1:4891/v1}"
+}
+
+external_api_info_json() {
+  jq -c '
+    . as $root |
+    (($root.external_api_profiles // []) | map(select((.id // "") == ($root.external_api_active_profile // ""))) | .[0]) as $sel |
+    (($root.external_api_profiles // []) | .[0]) as $first |
+    ($sel // $first // {}) as $a |
+    {
+      enabled: (($root.model_source // "local") == "api"),
+      active_id: (($a.id // "") | tostring),
+      profile: (($a.label // $a.name // "") | tostring),
+      base: (($a.base // $root.external_api_base // "") | tostring),
+      model: (($a.model // $root.external_api_model // "") | tostring),
+      vision: (($a.vision // $root.external_api_vision // false) | if type == "boolean" then . else (tostring == "true") end),
+      profiles: (($root.external_api_profiles // []) | map({
+        id: ((.id // "") | tostring),
+        label: ((.label // "") | tostring),
+        base: ((.base // "") | tostring),
+        model: ((.model // "") | tostring),
+        vision: ((.vision // false) | if type == "boolean" then . else (tostring == "true") end)
+      }))
+    }' "$CONFIG_FILE" 2>/dev/null || printf '{}'
+}
+
+# ── low-level probes ──────────────────────────────────────────────────────
+port_open() { (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null; }
+
+http_code() { curl -s -m 3 -o /dev/null -w '%{http_code}' "$@" 2>/dev/null || echo 000; }
+
+opencode_url() {
+  local u
+  u=$(timeout 6 opencode service status 2>/dev/null | grep -oE 'https?://[^ ]+' | head -1)
+  printf '%s' "${u:-}"
+}
+
+opencode_up() {
+  local u; u=$(opencode_url)
+  [[ -n "$u" ]] && [[ "$(http_code "$u/")" != "000" ]]
+}
+
+lm_service_running() {
+  # Calling lms while LM Studio is closed launches its background model
+  # service automatically. Only invoke lms for read-only queries when the app
+  # or its server is already running.
+  pgrep -x lm-studio >/dev/null 2>&1 || port_open "$LM_HOST" "$LM_PORT"
+}
+
+lm_up() {
+  # Check the port directly so status polling never invokes lms, which would
+  # start LM Studio's local model service when it is not already running.
+  port_open "$LM_HOST" "$LM_PORT"
+}
+
+hermes_pid() { pgrep -f 'hermes_cli.main.*gateway run' 2>/dev/null | head -1; }
+hermes_up() { [[ -n "$(hermes_pid)" ]]; }
+
+gui_running() {
+  case "$1" in
+    aistack)  pgrep -f '[a]istack-gtk' >/dev/null 2>&1 ;;
+    opencode) pgrep -f 'opencode-desktop/app\.asar' >/dev/null 2>&1 ;;
+    lmstudio) pgrep -x lm-studio >/dev/null 2>&1 ;;
+    hermes)   pgrep -f 'hermes-agent-desktop/app\.asar' >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+
+# run a predicate and emit a JSON boolean
+b2j() { "$@" >/dev/null 2>&1 && printf 'true' || printf 'false'; }
+
+# ── model names ───────────────────────────────────────────────────────────
+lm_loaded_model() {
+  if ! lm_service_running; then printf '%s' "-"; return; fi
+  local line
+  line=$(timeout 8 lms ps 2>&1 | grep -vE '^[[:space:]]*$' | sed -n '2p')
+  case "$line" in
+    ""|To\ *|No\ *|IDENTIFIER*) printf '%s' "-" ;;
+    *) printf '%s' "${line%%[[:space:]]*}" ;;
+  esac
+}
+
+hermes_model() {
+  local cfg="$HOME/.hermes/config.yaml"
+  [[ -r "$cfg" ]] || { printf '%s' "-"; return; }
+  awk '
+    /^model:[[:space:]]*$/ { inm=1; next }
+    inm && /^[^[:space:]]/   { exit }
+    inm && /^[[:space:]]+default:/ {
+      sub(/^[[:space:]]+default:[[:space:]]*/, "");
+      gsub(/"/, ""); print; exit
+    }' "$cfg"
+}
+
+# ── status ────────────────────────────────────────────────────────────────
+cell() { local s="$1" w="$2"; printf '%s%*s' "$s" $(( w - ${#s} )) ""; }
+trunch() { local s="$1" n="${2:-42}"; if (( ${#s} > n )); then printf '%s…' "${s:0:n-1}"; else printf '%s' "$s"; fi; }
+
+json_model_names() {
+  printf '%s' "${1:-[]}" | jq -r '
+    if type == "array" then
+      map(if type == "string" then . elif type == "object" then ((.id // .model // .modelKey // "") | tostring) else empty end)
+      | map(select(. != "")) | join(", ")
+    else "" end' 2>/dev/null || true
+}
+
+status_flag() { # $1 = up|down
+  if [[ "$1" == up ]]; then printf '%s' "${GRN}● up${R}  "; else printf '%s' "${RED}● down${R}"; fi
+}
+
+status_dash() { printf '%s—%s     ' "$D" "$R"; }
+
+print_status_row() {
+  local name="$1" gui_state="$2" service_state="$3" endpoint="$4" model="$5"
+  printf ' %-19s ' "$name"
+  case "$gui_state" in
+    up|down) status_flag "$gui_state" ;;
+    *) status_dash ;;
+  esac
+  printf ' '
+  case "$service_state" in
+    up|down) status_flag "$service_state" ;;
+    *) status_dash ;;
+  esac
+  printf '   '
+  cell "${endpoint:-—}" 36; printf ' '
+  printf '%s\n' "$(trunch "${model:-—}")"
+}
+
+print_status() {
+  local now ou lu hu luapi stup gpup ourl
+  now=$(date '+%Y-%m-%d %H:%M:%S')
+  ou="down"; lu="down"; hu="down"; luapi="down"; stup="down"; gpup="down"
+
+  opencode_up && ou="up"
+  lm_up && lu="up"
+  hermes_up && hu="up"
+  ourl=$(opencode_url)
+
+  local lu_json="" lu_model="" st_json="[]" st_model="" gp_json="[]" gp_model=""
+  if lu_json=$(lu_models_json 2>/dev/null); then
+    luapi="up"
+    lu_model=$(json_model_names "$lu_json")
+  else
+    lu_json="[]"
+  fi
+  if strata_up; then
+    stup="up"
+    st_json=$(strata_ready_models_json 2>/dev/null || printf '[]')
+    st_model=$(json_model_names "$st_json")
+  fi
+  if gp_json=$(gpt4all_models_json 2>/dev/null); then
+    gpup="up"
+    gp_model=$(json_model_names "$gp_json")
+  else
+    gp_json="[]"
+  fi
+
+  printf '\n %sAI STACK%s  %s%s%s\n' "$B" "$R" "$D" "$now" "$R"
+  printf ' %s\n' "──────────────────────────────────────────────────────────────────────────────────────────────"
+  printf ' %s%-19s %-6s %-9s %-36s %s%s\n' "$B" "COMPONENT" "GUI" "SERVICE" "ENDPOINT" "MODEL" "$R"
+
+  local oc_gui="down" lm_gui="down" hm_gui="down"
+  gui_running opencode && oc_gui="up"
+  gui_running lmstudio && lm_gui="up"
+  gui_running hermes && hm_gui="up"
+  print_status_row "opencode" "$oc_gui" "$ou" "${ourl:-—}" "—"
+  print_status_row "lmstudio" "$lm_gui" "$lu" "http://${LM_HOST}:${LM_PORT}" "$(lm_loaded_model | sed 's/^-$//')"
+  print_status_row "hermes" "$hm_gui" "$hu" "http://${HERMES_HOST}:${HERMES_PORT}" "$(hermes_model | sed 's/^-$//')"
+  print_status_row "locallyuncensored" "-" "$luapi" "$(lu_api_base)" "$lu_model"
+  print_status_row "strata" "-" "$stup" "$(strata_api_base)" "$st_model"
+  print_status_row "gpt4all" "-" "$gpup" "$(gpt4all_api_base)" "$gp_model"
+
+  printf ' %s\n' "──────────────────────────────────────────────────────────────────────────────────────────────"
+  local gui_list=""
+  local c
+  for c in "${GUI_APPS[@]}"; do
+    if gui_running "$c"; then gui_list+="$c "; fi
+  done
+  printf ' %sGUI apps: %s%s\n' "$D" "${gui_list:-none}" "$R"
+  local ext
+  ext=$(external_api_info_json)
+  if printf '%s' "$ext" | jq -e '.enabled == true' >/dev/null 2>&1; then
+    local p_label p_model p_base
+    p_label=$(printf '%s' "$ext" | jq -r '.profile // "API"')
+    p_model=$(printf '%s' "$ext" | jq -r '.model // "—"')
+    p_base=$(printf '%s' "$ext" | jq -r '.base // "—"')
+    printf ' %sAPI model source: %s · %s · %s%s\n' "$D" "$p_label" "$p_model" "$p_base" "$R"
+  fi
+  printf '\n'
+}
+
+print_status_json() {
+  local oc_gui lm_gui hm_gui oc_svc lm_svc hm_svc ourl lmodel hmodel
+  oc_gui=$(b2j gui_running opencode)
+  lm_gui=$(b2j gui_running lmstudio)
+  hm_gui=$(b2j gui_running hermes)
+  oc_svc=$(b2j opencode_up)
+  lm_svc=$(b2j lm_up)
+  hm_svc=$(b2j hermes_up)
+  ourl=$(opencode_url)
+  lmodel=$(lm_loaded_model); [[ "$lmodel" == "-" ]] && lmodel=""
+  hmodel=$(hermes_model);    [[ "$hmodel" == "-" ]] && hmodel=""
+
+  local lu_json="" lu_svc="false" lu_model=""
+  if lu_json=$(lu_models_json 2>/dev/null); then
+    lu_svc="true"; lu_model=$(json_model_names "$lu_json")
+  else
+    lu_json="[]"
+  fi
+  local st_svc="false" st_json='[]' st_model=""
+  if strata_up; then
+    st_svc="true"
+    st_json=$(strata_ready_models_json 2>/dev/null || printf '[]')
+    st_model=$(json_model_names "$st_json")
+  fi
+  local gp_json="" gp_svc="false" gp_model=""
+  if gp_json=$(gpt4all_models_json 2>/dev/null); then
+    gp_svc="true"; gp_model=$(json_model_names "$gp_json")
+  else
+    gp_json="[]"
+  fi
+  local ext; ext=$(external_api_info_json); [[ -n "$ext" ]] || ext='{}'
+  if ! printf '%s' "$ext" | jq -e . >/dev/null 2>&1; then ext='{}'; fi
+
+  jq -n \
+    --argjson oc_gui "$oc_gui" --argjson oc_svc "$oc_svc" \
+    --argjson lm_gui "$lm_gui" --argjson lm_svc "$lm_svc" \
+    --argjson hm_gui "$hm_gui" --argjson hm_svc "$hm_svc" \
+    --argjson lu_svc "$lu_svc" --argjson st_svc "$st_svc" --argjson gp_svc "$gp_svc" \
+    --argjson external "$ext" \
+    --arg oc_url "$ourl" \
+    --arg lm_url "http://${LM_HOST}:${LM_PORT}" \
+    --arg hm_url "http://${HERMES_HOST}:${HERMES_PORT}" \
+    --arg lu_url "$(lu_api_base)" \
+    --arg st_url "$(strata_api_base)" \
+    --arg gp_url "$(gpt4all_api_base)" \
+    --arg lmodel "$lmodel" --arg hmodel "$hmodel" \
+    --arg lumodel "$lu_model" --arg stmodel "$st_model" --arg gpmodel "$gp_model" \
+    '{
+      components: [
+        {name:"opencode", label:"OpenCode", gui:$oc_gui, service:$oc_svc, endpoint:$oc_url, model:""},
+        {name:"lmstudio", label:"LM Studio", gui:$lm_gui, service:$lm_svc, endpoint:$lm_url, model:$lmodel},
+        {name:"hermes",   label:"Hermes",    gui:$hm_gui, service:$hm_svc, endpoint:$hm_url, model:$hmodel},
+        {name:"locallyuncensored", label:"Locally Uncensored", gui:false, service:$lu_svc, endpoint:$lu_url, model:$lumodel},
+        {name:"strata",   label:"Strata",    gui:false, service:$st_svc, endpoint:$st_url, model:$stmodel},
+        {name:"gpt4all",  label:"GPT4All",   gui:false, service:$gp_svc, endpoint:$gp_url, model:$gpmodel}
+      ],
+      external_api: $external
+    }'
+}
+
+cmd_status() {
+  case "${1:-}" in
+    --json) print_status_json ;;
+    --watch|-w) while true; do clear; print_status; sleep 2; done ;;
+    *) print_status ;;
+  esac
+}
+
+# ── name normalisation ────────────────────────────────────────────────────
+norm() {
+  case "${1,,}" in
+    opencode|oc|code) printf 'opencode' ;;
+    lmstudio|lm-studio|lm|lms) printf 'lmstudio' ;;
+    hermes|her) printf 'hermes' ;;
+    all) printf 'all' ;;
+    *) printf '%s' "${1,,}" ;;
+  esac
+}
+
+targets() {
+  local t; t=$(norm "${1:-all}")
+  if [[ "$t" == all ]]; then printf '%s\n' "${ALL[@]}"; else printf '%s\n' "$t"; fi
+}
+
+norm_gui() {
+  case "${1,,}" in
+    all) printf 'all' ;;
+    aistack|stack|manager|gui) printf 'aistack' ;;
+    opencode|oc|code) printf 'opencode' ;;
+    lmstudio|lm-studio|lm|lms) printf 'lmstudio' ;;
+    hermes|her) printf 'hermes' ;;
+    *) printf '%s' "${1,,}" ;;
+  esac
+}
+
+gui_targets() {
+  local t; t=$(norm_gui "${1:-all}")
+  if [[ "$t" == all ]]; then printf '%s\n' "${GUI_APPS[@]}"; else printf '%s\n' "$t"; fi
+}
+
+# ── start / stop ──────────────────────────────────────────────────────────
+start_one() {
+  case "$1" in
+    opencode)
+      if opencode_up; then ok "OpenCode service already up"; return 0; fi
+      info "Starting OpenCode background service…"
+      opencode service start && ok "OpenCode service started" || { err "failed to start OpenCode service"; return 1; }
+      ;;
+    lmstudio)
+      if lm_up; then ok "LM Studio server already up on :${LM_PORT}"; return 0; fi
+      info "Starting LM Studio server on :${LM_PORT}…"
+      lms server start && ok "LM Studio server started" || { err "failed to start LM Studio server"; return 1; }
+      ;;
+    hermes)
+      if hermes_up; then ok "Hermes gateway already running (PID $(hermes_pid))"; return 0; fi
+      info "Starting Hermes gateway (profile: ${HERMES_PROFILE})…"
+      ( setsid nohup hermes --profile "$HERMES_PROFILE" gateway run --quiet \
+          >>"$STATE_DIR/hermes-gateway.log" 2>&1 & echo $! >"$STATE_DIR/hermes-gateway.pid" )
+      for _ in {1..15}; do hermes_up && break; sleep 1; done
+      if hermes_up; then ok "Hermes gateway started (PID $(hermes_pid))"; else
+        err "Hermes gateway did not come up — see $STATE_DIR/hermes-gateway.log"; return 1; fi
+      ;;
+    *) err "unknown component: $1"; return 2 ;;
+  esac
+}
+
+stop_one() {
+  case "$1" in
+    opencode)
+      info "Stopping OpenCode background service…"
+      opencode service stop >/dev/null 2>&1 && ok "OpenCode service stopped" || warn "OpenCode service was not running"
+      ;;
+    lmstudio)
+      if ! lm_service_running; then
+        info "LM Studio is not running"
+        return 0
+      fi
+      info "Unloading LM Studio models…"
+      lms unload --all >/dev/null 2>&1 || true
+      info "Stopping LM Studio server…"
+      lms server stop >/dev/null 2>&1 && ok "LM Studio server stopped" || warn "LM Studio server was not running"
+      ;;
+    hermes)
+      info "Stopping Hermes gateway…"
+      hermes gateway stop >/dev/null 2>&1 || true
+      pkill -f 'hermes_cli.main.*gateway run' >/dev/null 2>&1 || true
+      pkill -f "$HOME/.hermes/tools/llamacpp.*llama-server" >/dev/null 2>&1 || true
+      sleep 1
+      if hermes_up; then err "Hermes gateway still running"; return 1; else ok "Hermes gateway stopped"; fi
+      ;;
+    *) err "unknown component: $1"; return 2 ;;
+  esac
+}
+
+restart_one() { stop_one "$1"; start_one "$1"; }
+
+# ── GUI apps ──────────────────────────────────────────────────────────────
+ui_one() {
+  if gui_running "$1"; then ok "$1 app already open"; return 0; fi
+  case "$1" in
+    aistack)
+      local gtk; gtk=$(gtk_bin) || { err "Rosark GUI not found"; return 1; }
+      info "Opening Rosark…"; setsid nohup "$gtk" >/dev/null 2>&1 & ;;
+    opencode) info "Opening OpenCode…"; setsid nohup opencode-desktop >/dev/null 2>&1 & ;;
+    lmstudio) info "Opening LM Studio…"; setsid nohup lm-studio >/dev/null 2>&1 & ;;
+    hermes)   info "Opening Hermes…";   setsid nohup hermes-desktop >/dev/null 2>&1 & ;;
+    *) err "unknown GUI app: $1"; return 2 ;;
+  esac
+  disown 2>/dev/null || true
+  ok "$1 app launch requested"
+}
+
+close_one() {
+  case "$1" in
+    aistack)  pkill -f '[a]istack-gtk' >/dev/null 2>&1 ;;
+    opencode) pkill -f 'opencode-desktop/app\.asar' >/dev/null 2>&1 ;;
+    lmstudio)
+      pkill -f '[l]m-studio --run-as-service' >/dev/null 2>&1 || true
+      pkill -f '[l]m-studio\.AppImage --run-as-service' >/dev/null 2>&1 || true
+      pkill -x lm-studio >/dev/null 2>&1 || true
+      sleep 1
+      if gui_running lmstudio || pgrep -f '[l]m-studio --run-as-service' >/dev/null 2>&1; then
+        pkill -9 -f '[l]m-studio --run-as-service' >/dev/null 2>&1 || true
+        pkill -9 -f '[l]m-studio\.AppImage --run-as-service' >/dev/null 2>&1 || true
+        pkill -9 -x lm-studio >/dev/null 2>&1 || true
+      fi ;;
+    hermes)   pkill -f 'hermes-agent-desktop/app\.asar' >/dev/null 2>&1 ;;
+    *) err "unknown GUI app: $1"; return 2 ;;
+  esac
+  ok "$1 app closed"
+}
+
+# ── commands ──────────────────────────────────────────────────────────────
+cmd_start()   { local r=0 c; for c in $(targets "${1:-all}"); do start_one "$c" || r=1; done; return $r; }
+cmd_stop()    { local r=0 c; for c in $(targets "${1:-all}"); do stop_one  "$c" || r=1; done; return $r; }
+cmd_restart() { local r=0 c; for c in $(targets "${1:-all}"); do restart_one "$c" || r=1; done; return $r; }
+cmd_ui()      { local r=0 c; for c in $(gui_targets "${1:-all}"); do ui_one "$c" || r=1; done; return $r; }
+cmd_close()   { local r=0 c; for c in $(gui_targets "${1:-all}"); do close_one "$c" || r=1; done; return $r; }
+
+cmd_up() {
+  info "Bringing the whole stack up…"
+  cmd_start all
+  cmd_ui all
+  print_status
+}
+
+cmd_down() {
+  info "Shutting the whole stack down…"
+  cmd_close all
+  cmd_stop all
+}
+
+lu_models_json() {
+  local base token raw
+  base=$(lu_api_base); token=$(cfg_get lu_api_token "")
+  if [[ -n "$token" ]]; then
+    raw=$(curl -fsS -m 2 -H 'Accept: application/json' \
+      -H "Authorization: Bearer $token" -H "x-api-key: $token" \
+      "$base/models" 2>/dev/null) || return 1
+  else
+    raw=$(curl -fsS -m 2 -H 'Accept: application/json' "$base/models" 2>/dev/null) || return 1
+  fi
+  [[ -n "$raw" ]] || return 1
+  printf '%s' "$raw" | jq -c '
+    (if type == "object" then (.data // .models // []) else . end)
+    | if type == "array" then
+        [ .[] | if type == "string" then {id:.}
+                elif type == "object" then {id:((.id // .model // .name // "")|tostring)}
+                else empty end | select(.id != "") ]
+      else [] end' 2>/dev/null
+}
+
+strata_ready_models_json() {
+  local base key raw
+  base=$(strata_api_base); key=$(strata_api_key)
+  if [[ -n "$key" ]]; then
+    raw=$(curl -fsS -m 2 -H 'Accept: application/json' \
+      -H "Authorization: Bearer $key" "$base/models" 2>/dev/null) || return 1
+  else
+    raw=$(curl -fsS -m 2 -H 'Accept: application/json' "$base/models" 2>/dev/null) || return 1
+  fi
+  [[ -n "$raw" ]] || return 1
+  printf '%s' "$raw" | jq -c '
+    (if type == "object" then (.data // .models // []) else . end)
+    | if type == "array" then
+        [ .[] | if type == "string" then {id:.}
+                elif type == "object" then {id:((.id // .model // .name // "")|tostring)}
+                else empty end | select(.id != "") ]
+      else [] end' 2>/dev/null
+}
+
+strata_up() {
+  local host code key
+  host=$(strata_host_base); key=$(strata_api_key)
+  if [[ -n "$key" ]]; then
+    code=$(http_code -H "Authorization: Bearer $key" "$host/api/health")
+  else
+    code=$(http_code "$host/api/health")
+  fi
+  [[ "$code" != "000" ]]
+}
+
+strata_models_json() {
+  local host key raw
+  host=$(strata_host_base); key=$(strata_api_key)
+  if [[ -n "$key" ]]; then
+    raw=$(curl -sS -m 4 -H 'Accept: application/json' \
+      -H "Authorization: Bearer $key" "$host/api/native" 2>/dev/null)
+  else
+    raw=$(curl -sS -m 4 -H 'Accept: application/json' "$host/api/native" 2>/dev/null)
+  fi
+  [[ -n "$raw" ]] || { printf '[]'; return 0; }
+  printf '%s' "$raw" | jq -c '
+    [.installed.models[]? | select(.ready != false) |
+      {id:(.model // ""), label:(.model_name // .model // ""),
+       context:(.context // 0), vision:(.visionEnabled // false)}]
+    | map(select(.id != ""))' 2>/dev/null || printf '[]'
+}
+
+gpt4all_models_json() {
+  local base token raw
+  base=$(gpt4all_api_base); token=$(cfg_get gpt4all_api_key "")
+  if [[ -n "$token" ]]; then
+    raw=$(curl -fsS -m 2 -H 'Accept: application/json' \
+      -H "Authorization: Bearer $token" "$base/models" 2>/dev/null) || return 1
+  else
+    raw=$(curl -fsS -m 2 -H 'Accept: application/json' "$base/models" 2>/dev/null) || return 1
+  fi
+  [[ -n "$raw" ]] || return 1
+  printf '%s' "$raw" | jq -c '
+    (if type == "object" then (.data // .models // []) else . end)
+    | if type == "array" then
+        [ .[] | if type == "string" then {id:.}
+                elif type == "object" then {id:((.id // .model // .name // "")|tostring)}
+                else empty end | select(.id != "") ]
+      else [] end' 2>/dev/null
+}
+
+cmd_models_json() {
+  local ps='[]' ls='' hm st gp lu ext
+  if lm_service_running; then
+    ps=$(timeout 10 lms ps --json 2>/dev/null)
+    ls=$(timeout 30 lms ls --json 2>/dev/null)
+  fi
+  if [[ -n "$ps" ]] && printf '%s' "$ps" | jq -e . >/dev/null 2>&1; then :; else ps='[]'; fi
+  if [[ -n "$ls" ]] && printf '%s' "$ls" | jq -e . >/dev/null 2>&1; then
+    printf '%s\n' "$ls" >"$LM_MODELS_CACHE" 2>/dev/null || true
+  else
+    ls=''
+    if [[ -s "$LM_MODELS_CACHE" ]]; then
+      ls=$(cat "$LM_MODELS_CACHE" 2>/dev/null)
+      printf '%s' "$ls" | jq -e . >/dev/null 2>&1 || ls=''
+    fi
+  fi
+  [[ -z "$ls" ]] && ls='[]'
+  hm=$(hermes_model); [[ "$hm" == "-" ]] && hm=""
+  st=$(strata_models_json); [[ -z "$st" ]] && st='[]'
+  gp=$(gpt4all_models_json 2>/dev/null || printf '[]'); [[ -z "$gp" ]] && gp='[]'
+  lu=$(lu_models_json 2>/dev/null || printf '[]'); [[ -z "$lu" ]] && lu='[]'
+  ext=$(external_api_info_json); [[ -n "$ext" ]] || ext='{}'
+  if ! printf '%s' "$ext" | jq -e . >/dev/null 2>&1; then ext='{}'; fi
+  jq -n \
+    --argjson loaded "$ps" --argjson available "$ls" --arg hermes "$hm" \
+    --argjson strata "$st" --argjson gpt4all "$gp" --argjson lu "$lu" \
+    --argjson external_api "$ext" \
+    --arg lm_url "http://${LM_HOST}:${LM_PORT}/v1" \
+    --arg hm_url "http://${HERMES_HOST}:${HERMES_PORT}/v1" \
+    --arg st_url "$(strata_api_base)" \
+    --arg gp_url "$(gpt4all_api_base)" \
+    --arg lu_url "$(lu_api_base)" \
+    '{loaded:$loaded, available:$available,
+      hermes:{model:$hermes, endpoint:$hm_url},
+      locallyuncensored:{models:$lu, endpoint:$lu_url},
+      strata:{models:$strata, endpoint:$st_url},
+      gpt4all:{models:$gpt4all, endpoint:$gp_url},
+      external_api:$external_api,
+      endpoints:{lmstudio:$lm_url, hermes:$hm_url,
+        locallyuncensored:$lu_url, strata:$st_url, gpt4all:$gp_url}}'
+}
+
+cmd_models() {
+  if [[ "${1:-}" == "--json" ]]; then cmd_models_json; return 0; fi
+  printf '\n%sLM Studio — loaded%s\n' "$B" "$R"
+  if ! have lms; then warn "lms not found";
+  elif lm_service_running; then timeout 8 lms ps 2>&1 | sed '/^$/d';
+  else info "LM Studio is not running — start it with: aistack start lmstudio"; fi
+  printf '\n%sLM Studio — available GGUF models%s\n' "$B" "$R"
+  if have lms && lm_service_running; then
+    timeout 30 lms ls 2>&1 | sed '/^$/d'
+  elif [[ -s "$LM_MODELS_CACHE" ]]; then
+    jq -r '.[] | "  \(.modelKey // .path // .identifier // "?")  \(.displayName // "")"' \
+      "$LM_MODELS_CACHE" 2>/dev/null || true
+  elif have lms; then
+    warn "Available models will be listed once LM Studio is started"
+  fi
+  printf '\n%sHermes%s\n' "$B" "$R"
+  printf '  model:    %s\n' "$(hermes_model)"
+  printf '  endpoint: http://%s:%s/v1\n' "$HERMES_HOST" "$HERMES_PORT"
+  printf '\n%sLocally Uncensored%s\n' "$B" "$R"
+  lu_models_json 2>/dev/null | jq -r '.[] | "  \(.id)"' 2>/dev/null || true
+  printf '  endpoint: %s\n' "$(lu_api_base)"
+  printf '\n%sStrata%s\n' "$B" "$R"
+  strata_models_json | jq -r '.[] | "  \(.id) (\(.label))"' 2>/dev/null || true
+  printf '  endpoint: %s\n' "$(strata_api_base)"
+  printf '\n%sGPT4All%s\n' "$B" "$R"
+  gpt4all_models_json 2>/dev/null | jq -r '.[] | "  \(.id)"' 2>/dev/null || true
+  printf '  endpoint: %s\n' "$(gpt4all_api_base)"
+  local ext
+  ext=$(external_api_info_json)
+  printf '\n%sExternal API profiles%s\n' "$B" "$R"
+  if printf '%s' "$ext" | jq -e '.profiles | length > 0' >/dev/null 2>&1; then
+    printf '%s' "$ext" | jq -r '
+      .profiles[] |
+      "  \(.label // "API")\(if (.id // "") == "" then "" else " [" + (.id // "") + "]" end) · \(.model // "—") · \(.base // "—")" +
+      (if .vision then " · vision" else "" end)' 2>/dev/null || true
+    printf '  active source: %s · %s\n' \
+      "$(printf '%s' "$ext" | jq -r 'if .enabled then "API" else "Local" end')" \
+      "$(printf '%s' "$ext" | jq -r '.profile // "—"')"
+  else
+    printf '  none configured\n'
+  fi
+  printf '\n%sEndpoints%s\n' "$B" "$R"
+  printf '  LM Studio  : http://%s:%s/v1\n' "$LM_HOST" "$LM_PORT"
+  printf '  Hermes     : http://%s:%s/v1\n' "$HERMES_HOST" "$HERMES_PORT"
+  printf '  LU         : %s\n' "$(lu_api_base)"
+  printf '  Strata     : %s\n' "$(strata_api_base)"
+  printf '  GPT4All    : %s\n' "$(gpt4all_api_base)"
+  local ou; ou=$(opencode_url); [[ -n "$ou" ]] && printf '  OpenCode   : %s\n' "$ou"
+  local ext_base; ext_base=$(printf '%s' "$ext" | jq -r '.base // ""')
+  [[ -n "$ext_base" ]] && printf '  External   : %s\n' "$ext_base"
+  printf '\n'
+}
+
+cmd_load() {
+  [[ $# -ge 1 ]] || { err "usage: aistack load <model-key> [extra lms load flags]"; return 2; }
+  local key="$1"; shift
+  info "Loading LM Studio model: $key"
+  # lms only honours load flags placed before the model key.
+  lms load "$@" "$key" -y
+}
+
+cmd_logs() {
+  local c; c=$(norm "${1:-}"); local follow="${2:-}"
+  case "$c" in
+    opencode) [[ -f "$OPENCODE_LOG" ]] || { err "log not found: $OPENCODE_LOG"; return 1; }
+              if [[ "$follow" == "-f" ]]; then tail -f "$OPENCODE_LOG"; else tail -n 80 "$OPENCODE_LOG"; fi ;;
+    lmstudio) local f; f=$(ls -t "$HOME"/.lmstudio/server-logs/*/*.log 2>/dev/null | head -1)
+              [[ -n "$f" ]] || { err "no LM Studio server logs found"; return 1; }
+              info "log: $f"
+              if [[ "$follow" == "-f" ]]; then tail -f "$f"; else tail -n 80 "$f"; fi ;;
+    hermes)   if [[ "$follow" == "-f" ]]; then hermes logs gateway -f; else hermes logs gateway -n 80; fi ;;
+    *) err "usage: aistack logs <opencode|lmstudio|hermes> [-f]"; return 2 ;;
+  esac
+}
+
+cmd_doctor() {
+  local problems=0
+  printf '\n%sRosark doctor%s\n\n' "$B" "$R"
+
+  check_bin() { if have "$1"; then ok "$1 found: $(command -v "$1")"; else err "$1 MISSING"; problems=$((problems+1)); fi; }
+  check_bin opencode; check_bin lms; check_bin hermes; check_bin curl; check_bin jq
+  local gtk_path; gtk_path=$(gtk_bin 2>/dev/null || true)
+  if [[ -n "$gtk_path" ]]; then
+    ok "Rosark GUI found: $gtk_path"
+  else
+    warn "Rosark GUI not found (expected under src/aistack-gtk or ~/.local/bin)"
+  fi
+  [[ -x "$TRAY_BIN" ]] && ok "Tray helper found: $TRAY_BIN" || warn "Tray helper not found: $TRAY_BIN"
+
+  printf '\n%sCore services%s\n' "$B" "$R"
+  if port_open "$LM_HOST" "$LM_PORT"; then
+    local code; code=$(http_code "http://${LM_HOST}:${LM_PORT}/v1/models")
+    ok "LM Studio :${LM_PORT} reachable (HTTP $code)"
+  else err "LM Studio :${LM_PORT} not listening"; problems=$((problems+1)); fi
+
+  if port_open "$HERMES_HOST" "$HERMES_PORT"; then
+    if [[ -r "$HERMES_KEY_FILE" ]]; then
+      local code; code=$(http_code -H "Authorization: Bearer $(cat "$HERMES_KEY_FILE")" "http://${HERMES_HOST}:${HERMES_PORT}/v1/models")
+      ok "Hermes :${HERMES_PORT} reachable (HTTP $code, key ok)"
+    else ok "Hermes :${HERMES_PORT} reachable (no key file)"; fi
+  else err "Hermes :${HERMES_PORT} not listening"; problems=$((problems+1)); fi
+
+  local ou; ou=$(opencode_url)
+  if [[ -n "$ou" ]]; then ok "OpenCode service: $ou"; else err "OpenCode service not running"; problems=$((problems+1)); fi
+
+  printf '\n%sAdditional backends%s\n' "$B" "$R"
+  local lu_json gp_json
+  if lu_json=$(lu_models_json 2>/dev/null); then
+    ok "Locally Uncensored reachable at $(lu_api_base) ($(printf '%s' "$lu_json" | jq 'length')) model(s)"
+  elif have locally-uncensored; then
+    warn "Locally Uncensored is installed but not reachable at $(lu_api_base)"
+  else
+    info "Locally Uncensored not installed (optional)"
+  fi
+  if strata_up; then
+    ok "Strata reachable at $(strata_api_base)"
+  elif have strata || [[ -d "$HOME/.strata" ]]; then
+    warn "Strata is installed but not reachable at $(strata_api_base)"
+  else
+    info "Strata not installed (optional)"
+  fi
+  if gp_json=$(gpt4all_models_json 2>/dev/null); then
+    ok "GPT4All reachable at $(gpt4all_api_base) ($(printf '%s' "$gp_json" | jq 'length')) model(s)"
+  elif have gpt4all || [[ -d "$HOME/.local/share/nomic.ai/GPT4All" ]] || [[ -d "$HOME/.local/share/gpt4all" ]]; then
+    warn "GPT4All is installed but not reachable at $(gpt4all_api_base)"
+  else
+    info "GPT4All not installed (optional)"
+  fi
+
+  local ext api_base api_model api_key code
+  ext=$(external_api_info_json)
+  if printf '%s' "$ext" | jq -e '.enabled == true' >/dev/null 2>&1; then
+    api_base=$(printf '%s' "$ext" | jq -r '.base // ""')
+    api_model=$(printf '%s' "$ext" | jq -r '.model // ""')
+    if [[ -z "$api_base" || -z "$api_model" ]]; then
+      err "External API model source is enabled but base URL or model is missing"
+      problems=$((problems+1))
+    else
+      api_key=$(jq -r '
+        . as $root |
+        (($root.external_api_profiles // []) |
+          map(select((.id // "") == ($root.external_api_active_profile // ""))) | .[0]) as $sel |
+        (($root.external_api_profiles // []) | .[0]) as $first |
+        (($sel // $first // {}).key // $root.external_api_key // "") | tostring
+      ' "$CONFIG_FILE" 2>/dev/null)
+      if [[ -n "$api_key" ]]; then
+        code=$(http_code -H "Authorization: Bearer $api_key" "${api_base%/}/models")
+      else
+        code=$(http_code "${api_base%/}/models")
+      fi
+      if [[ "$code" != "000" ]]; then
+        ok "External API reachable: $api_base ($api_model, HTTP $code)"
+      else
+        err "External API unreachable: $api_base"; problems=$((problems+1))
+      fi
+    fi
+  fi
+
+  printf '\n'
+  local free; free=$(df -h "$HOME" | awk 'NR==2{print $4}')
+  ok "Disk free on \$HOME: $free"
+  if have rocm-smi; then
+    local vram; vram=$(rocm-smi --showmeminfo vram 2>/dev/null | grep -i 'Total' | head -1 | sed 's/^[[:space:]]*//')
+    [[ -n "$vram" ]] && ok "VRAM: $vram"
+  fi
+
+  printf '\n'
+  if (( problems == 0 )); then ok "All checks passed."; else err "$problems check(s) need attention."; fi
+  return 0
+}
+
+cmd_config() {
+  case "${1:-get}" in
+    get) jq -r --arg k "${2:-}" 'if $k=="" then . else .[$k] end' "$CONFIG_FILE" ;;
+    set)
+      [[ $# -ge 3 ]] || { err "usage: aistack config set <key> <json-value>"; return 2; }
+      local tmp; tmp=$(mktemp)
+      if jq --arg k "$2" --argjson v "$3" '.[$k]=$v' "$CONFIG_FILE" >"$tmp"; then
+        mv "$tmp" "$CONFIG_FILE"; ok "$2 = $3"
+      else
+        rm -f "$tmp"; err "invalid JSON value: $3"; return 1
+      fi ;;
+    *) err "usage: aistack config get [key] | set <key> <json-value>"; return 2 ;;
+  esac
+}
+
+cmd_autostart() {
+  case "${1:-status}" in
+    on)
+      mkdir -p "$(dirname "$AUTOSTART_FILE")"
+      cat >"$AUTOSTART_FILE" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Rosark
+Comment=Start Rosark minimized to the system tray
+Exec=$(gtk_bin) --minimized
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+      cmd_config set autostart true >/dev/null
+      ok "autostart enabled — $AUTOSTART_FILE" ;;
+    off)
+      rm -f "$AUTOSTART_FILE"
+      cmd_config set autostart false >/dev/null
+      ok "autostart disabled" ;;
+    status)
+      [[ -f "$AUTOSTART_FILE" ]] && printf 'on\n' || printf 'off\n' ;;
+    *) err "usage: aistack autostart on|off|status"; return 2 ;;
+  esac
+}
+
+cmd_tray() {
+  case "${1:-status}" in
+    start)
+      if pgrep -f "$TRAY_BIN" >/dev/null 2>&1; then ok "tray already running"; return 0; fi
+      [[ -x "$TRAY_BIN" ]] || { err "tray helper not found: $TRAY_BIN"; return 1; }
+      ( setsid nohup "$TRAY_BIN" >>"$STATE_DIR/tray.log" 2>&1 & )
+      sleep 1
+      if pgrep -f "$TRAY_BIN" >/dev/null 2>&1; then ok "tray started"; else err "tray failed — see $STATE_DIR/tray.log"; return 1; fi ;;
+    stop)
+      pkill -f "$TRAY_BIN" >/dev/null 2>&1
+      ok "tray stopped" ;;
+    status)
+      pgrep -f "$TRAY_BIN" >/dev/null 2>&1 && printf 'running\n' || printf 'stopped\n' ;;
+    *) err "usage: aistack tray start|stop|status"; return 2 ;;
+  esac
+}
+
+# ── additional GUI-aligned commands ───────────────────────────────────────
+cmd_ask() {
+  [[ $# -ge 1 && -n "${1:-}" ]] || {
+    err 'usage: aistack ask "<prompt>" [--task auto|general|code|quick|reasoning|vision] [--model NAME] [--backend lmstudio|hermes|lu|strata|gpt4all|api] [--session ID|new] [--title TITLE]'
+    return 2
+  }
+  local gtk
+  gtk=$(gtk_bin) || { err "Rosark helper not found"; return 1; }
+  local args=("$@") has_task=0 arg
+  for arg in "$@"; do
+    [[ "$arg" == "--task" ]] && has_task=1
+  done
+  if (( ! has_task )); then
+    args+=(--task "$(cfg_get default_task auto)")
+  fi
+  "$gtk" --ask "${args[@]}"
+}
+
+cmd_chat() {
+  local gtk target="new" title="" task="" model="" backend=""
+  gtk=$(gtk_bin) || { err "Rosark helper not found"; return 1; }
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --title) title="${2:-}"; shift 2 ;;
+      --task) task="${2:-}"; shift 2 ;;
+      --model) model="${2:-}"; shift 2 ;;
+      --backend) backend="${2:-}"; shift 2 ;;
+      --session) target="${2:-}"; shift 2 ;;
+      -h|--help)
+        say 'usage: aistack chat [new|latest|<session-id>] [--title T] [--task T] [--model NAME] [--backend NAME]'
+        return 0 ;;
+      -*) err "unknown option: $1"; return 2 ;;
+      *) target="$1"; shift ;;
+    esac
+  done
+  [[ -n "$task" ]] || task=$(cfg_get default_task auto)
+  local response session_id=""
+  if [[ -z "$target" || "$target" == "new" ]]; then
+    response=$("$gtk" --session-new "${title:-New chat}")
+    session_id=$(printf '%s' "$response" | jq -r '.session.id // empty' 2>/dev/null)
+  elif [[ "$target" == "latest" || "$target" == "last" ]]; then
+    response=$("$gtk" --sessions-json aistack)
+    session_id=$(printf '%s' "$response" | jq -r '.sessions[0].id // empty' 2>/dev/null)
+    if [[ -z "$session_id" ]]; then
+      info "No saved Rosark session yet — starting a new one."
+      response=$("$gtk" --session-new "${title:-New chat}")
+      session_id=$(printf '%s' "$response" | jq -r '.session.id // empty' 2>/dev/null)
+    fi
+  else
+    session_id="$target"
+  fi
+  [[ -n "$session_id" ]] || { err "Could not start CLI chat session"; return 1; }
+  local title_now
+  title_now=$("$gtk" --sessions-json aistack 2>/dev/null | jq -r --arg id "$session_id" '.sessions[]? | select(.id == $id) | .title' | head -1)
+  printf '\n%sRosark CLI Chat%s · %s %s(%s)%s\n' "$B" "$R" "${title_now:-New chat}" "$D" "$session_id" "$R"
+  printf '%sType /exit or /quit to leave. Messages are saved to the session.%s\n\n' "$D" "$R"
+  local line args
+  while true; do
+    if [[ -t 0 ]]; then
+      IFS= read -r -e -p "You> " line || break
+    else
+      IFS= read -r line || break
+    fi
+    [[ -z "${line//[[:space:]]/}" ]] && continue
+    case "$line" in
+      /exit|/quit|exit|quit) break ;;
+    esac
+    args=("$line" --task "$task" --session "$session_id")
+    [[ -n "$model" ]] && args+=(--model "$model")
+    [[ -n "$backend" ]] && args+=(--backend "$backend")
+    "$gtk" --ask "${args[@]}" || true
+    printf '\n'
+  done
+}
+
+cmd_sessions() {
+  local gtk
+  gtk=$(gtk_bin) || { err "Rosark helper not found"; return 1; }
+  local action="${1:-list}"
+  if [[ $# -gt 0 ]]; then shift; fi
+  if [[ "$action" == "--json" ]]; then
+    action="list"; set -- --json
+  elif [[ "$action" == "--all" || "$action" == "--source" || "$action" == "-s" || "$action" == "--list" ]]; then
+    action="list"
+  elif [[ "$action" == -* ]]; then
+    action="list"; set -- "$action" "$@"
+  fi
+  case "$action" in
+    list|ls)
+      local source="aistack" json=0 arg
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          --all) source=""; shift ;;
+          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          *) source="$1"; shift ;;
+        esac
+      done
+      local response
+      if [[ -z "$source" ]]; then
+        response=$("$gtk" --sessions-json)
+      else
+        response=$("$gtk" --sessions-json "$source")
+      fi
+      if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+        err "$(printf '%s' "$response" | jq -r '.error // "Could not read sessions"' 2>/dev/null)"
+        return 1
+      fi
+      if (( json )); then
+        printf '%s' "$response" | jq '.sessions'
+        return 0
+      fi
+      local label="Rosark"
+      [[ -n "$source" ]] && label="$source"
+      [[ -z "$source" ]] && label="all apps"
+      printf '\n%sSaved sessions%s %s(%s)%s\n' "$B" "$R" "$D" "$label" "$R"
+      local found=0
+      while IFS=$'\t' read -r src id title count updated model; do
+        [[ -n "$id" ]] || continue
+        local when=""
+        if [[ "$updated" =~ ^[0-9]+$ ]] && (( updated > 0 )); then
+          when=$(date -d "@$((updated / 1000))" '+%Y-%m-%d %H:%M' 2>/dev/null || true)
+        fi
+        printf '  %-8s %-14s %-44s %4s msg  %s\n' \
+          "$src" "$(trunch "$id" 14)" "$(trunch "$title" 44)" "$count" "$when"
+        found=1
+      done < <(printf '%s' "$response" | jq -r '.sessions[] |
+        [(.source // ""), (.id // ""), (.title // "Untitled session"),
+         ((.count // .messages // 0) | tostring), ((.updated // 0) | tostring),
+         (.model // "")] | @tsv')
+      (( found )) || say "  No saved sessions."
+      printf '\n' ;;
+    show)
+      local source="aistack" id="" json=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          *) id="$1"; shift ;;
+        esac
+      done
+      [[ -n "$id" ]] || { err "usage: aistack sessions show [--source SRC] <id|title> [--json]"; return 2; }
+      local response
+      response=$("$gtk" --session-transcript "$source" "$id") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Session not found."' 2>/dev/null)"
+        return 1
+      }
+      if (( json )); then
+        printf '%s\n' "$response"
+      else
+        printf '\n%s%s%s · %s %s(%s)%s\n' "$B" \
+          "$(printf '%s' "$response" | jq -r '.label // .source // "Session"')" "$R" \
+          "$(printf '%s' "$response" | jq -r '.title // ""')" "$D" \
+          "$(printf '%s' "$response" | jq -r '.id // ""')" "$R"
+        printf '%s\n' "────────────────────────────────────────────────────────────────────────────────────────────"
+        printf '%s' "$response" | jq -r '.messages[]? |
+          "\n[" + ((.role // "assistant") | ascii_upcase) + "]\n" +
+          ((.thinking // "") | if length > 0 then "  [thinking] " + . else "" end) +
+          ((.text // .content // "") | tostring)' 2>/dev/null || true
+        printf '\n'
+      fi ;;
+    new)
+      local title=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) shift ;;
+          *) title="${*-}"; break ;;
+        esac
+      done
+      local response
+      response=$("$gtk" --session-new "${title:-New chat}") || { err "Could not create session"; return 1; }
+      printf '%s' "$response" | jq -r '"Created Rosark session " + (.session.id // "?") + " · " + (.session.title // "New chat")' ;;
+    import)
+      local json=0 path="" fallback=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          *) if [[ -z "$path" ]]; then path="$1"; else fallback="$1"; fi; shift ;;
+        esac
+      done
+      [[ -n "$path" ]] || { err "usage: aistack sessions import <file.json> [fallback-title] [--json]"; return 2; }
+      local response
+      response=$("$gtk" --session-import "$path" "$fallback") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Import failed"' 2>/dev/null)"
+        return 1
+      }
+      if (( json )); then
+        printf '%s\n' "$response"
+      else
+        printf '%s' "$response" | jq -r '.sessions[] | "Imported " + (.id // "?") + " · " + (.title // "session")'
+      fi ;;
+    export)
+      local source="aistack" id="" path="" json=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          *) if [[ -z "$id" ]]; then id="$1"; else path="$1"; fi; shift ;;
+        esac
+      done
+      [[ -n "$id" ]] || { err "usage: aistack sessions export [--source SRC] <id|title> [output.json]"; return 2; }
+      if [[ -z "$path" ]]; then
+        local title
+        title=$("$gtk" --session-transcript "$source" "$id" 2>/dev/null | jq -r '.title // "session"' 2>/dev/null)
+        local safe
+        safe=$(printf '%s' "${title:-session}" | sed 's/[^A-Za-z0-9._ -]+/_/g; s/^ *//; s/ *$//' | cut -c1-80)
+        path="${safe:-session}.json"
+        [[ "$path" == *.json ]] || path="${path}.json"
+      fi
+      local response
+      response=$("$gtk" --session-export "$source" "$id" "$path") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Export failed"' 2>/dev/null)"
+        return 1
+      }
+      if (( json )); then printf '%s\n' "$response"; else
+        ok "Exported $(printf '%s' "$response" | jq -r '.title // "session"') → $(printf '%s' "$response" | jq -r '.path // ""')"
+      fi ;;
+    fork)
+      local source="aistack" id="" title="" json=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          *) if [[ -z "$id" ]]; then id="$1"; else title="$1"; fi; shift ;;
+        esac
+      done
+      [[ -n "$id" ]] || { err "usage: aistack sessions fork [--source SRC] <id|title> [new-title]"; return 2; }
+      local response
+      response=$("$gtk" --session-fork "$source" "$id" "$title") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Fork failed"' 2>/dev/null)"
+        return 1
+      }
+      if (( json )); then printf '%s\n' "$response"; else
+        ok "Forked session → $(printf '%s' "$response" | jq -r '.session.id // "?"') · $(printf '%s' "$response" | jq -r '.session.title // "Fork"')"
+      fi ;;
+    merge)
+      local source_a="aistack" source_b="aistack" id_a="" id_b="" json=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          --source|-s) source_a="${2:-aistack}"; source_b="${2:-aistack}"; shift 2 ;;
+          --source-a) source_a="${2:-aistack}"; shift 2 ;;
+          --source-b) source_b="${2:-aistack}"; shift 2 ;;
+          *) if [[ -z "$id_a" ]]; then id_a="$1"; elif [[ -z "$id_b" ]]; then id_b="$1"; fi; shift ;;
+        esac
+      done
+      [[ -n "$id_a" && -n "$id_b" ]] || { err "usage: aistack sessions merge [--source-a SRC] [--source-b SRC] <id-a> <id-b>"; return 2; }
+      local response
+      response=$("$gtk" --session-merge "$source_a" "$id_a" "$source_b" "$id_b") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Merge failed"' 2>/dev/null)"
+        return 1
+      }
+      if (( json )); then printf '%s\n' "$response"; else
+        ok "Merged sessions → $(printf '%s' "$response" | jq -r '.session.id // "?"') · $(printf '%s' "$response" | jq -r '.session.title // "Merged"')"
+      fi ;;
+    rename)
+      local source="aistack" id="" title="" json=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          *) if [[ -z "$id" ]]; then id="$1"; else title="${*-}"; break; fi; shift ;;
+        esac
+      done
+      [[ -n "$id" && -n "$title" ]] || { err "usage: aistack sessions rename [--source SRC] <id|title> <new-title>"; return 2; }
+      local response
+      response=$("$gtk" --session-rename "$source" "$id" "$title") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Rename failed"' 2>/dev/null)"
+        return 1
+      }
+      if (( json )); then printf '%s\n' "$response"; else
+        ok "$(printf '%s' "$response" | jq -r '.message // "Session renamed."')"
+      fi ;;
+    continue)
+      local source="aistack" id="" start_chat=0 json=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) json=1; shift ;;
+          --chat) start_chat=1; shift ;;
+          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          *) id="$1"; shift ;;
+        esac
+      done
+      [[ -n "$id" ]] || { err "usage: aistack sessions continue [--source SRC] <id|title> [--chat]"; return 2; }
+      local response
+      response=$("$gtk" --session-copy "$source" "$id") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Could not continue session"' 2>/dev/null)"
+        return 1
+      }
+      local new_id
+      new_id=$(printf '%s' "$response" | jq -r '.session.id // empty' 2>/dev/null)
+      if (( start_chat )); then
+        cmd_chat "$new_id"
+      elif (( json )); then
+        printf '%s\n' "$response"
+      else
+        ok "Copied into Rosark session $new_id · $(printf '%s' "$response" | jq -r '.session.title // ""')"
+        say "Run: aistack chat $new_id"
+      fi ;;
+    *)
+      err "usage: aistack sessions [list [--source SRC|--all] [--json] | show <id> | new [title] | import <file> | export <id> [path] | fork <id> [title] | merge <id-a> <id-b> | rename <id> <title> | continue <id> [--chat]]"
+      return 2 ;;
+  esac
+}
+
+mcp_call() {
+  local op="$1" payload="${2:-{\}}"
+  local gtk
+  gtk=$(gtk_bin) || { printf '{"ok":false,"error":"Rosark helper not found"}'; return 1; }
+  printf '%s' "$payload" | "$gtk" --mcp-cli "$op"
+}
+
+cmd_mcp() {
+  local action="${1:-list}" jsonflag=0
+  [[ $# -gt 0 ]] && shift
+  if [[ "$action" == "--json" ]]; then action="list"; set -- --json; fi
+  case "$action" in
+    list|servers)
+      local arg
+      for arg in "$@"; do [[ "$arg" == "--json" ]] && jsonflag=1; done
+      local response
+      response=$(mcp_call list '{}') || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Could not read MCP servers"' 2>/dev/null)"
+        return 1
+      }
+      if (( jsonflag )); then
+        printf '%s' "$response" | jq '.servers'
+        return 0
+      fi
+      local count
+      count=$(printf '%s' "$response" | jq -r '.servers | length' 2>/dev/null || echo 0)
+      printf '\n%sMCP servers%s %s(%s configured)%s\n' "$B" "$R" "$D" "${count:-0}" "$R"
+      if [[ "${count:-0}" -gt 0 ]]; then
+        printf '%s' "$response" | jq -r '.servers[] |
+          [(.id // ""), (.label // "MCP"),
+           (if .enabled == false then "disabled" else "enabled" end),
+           (.transport // "stdio"),
+           (if .transport == "http" then (.url // "")
+            else ((.command // "") + (if (.args // []) | length > 0 then " " + ((.args // []) | join(" ")) else "" end)) end)
+          ] | @tsv' | while IFS=$'\t' read -r id label state transport target; do
+          printf '  %-15s %-22s %-8s %-6s %s\n' \
+            "$(trunch "$id" 15)" "$(trunch "$label" 22)" "$state" "$transport" "$(trunch "$target" 42)"
+        done
+      else
+        say "  No MCP servers configured."
+      fi
+      printf '\n' ;;
+    tools)
+      local gtk raw
+      gtk=$(gtk_bin) || { err "Rosark helper not found"; return 1; }
+      raw=$(timeout 25 "$gtk" --mcp-tools 2>/dev/null) || {
+        err "MCP tool query failed or timed out"; return 1;
+      }
+      if [[ "${1:-}" == "--json" ]]; then
+        printf '%s\n' "$raw"
+      else
+        printf '\n%sMCP tools%s\n' "$B" "$R"
+        printf '%s' "$raw" | jq -r '.[]? |
+          "  \(.function.name // .name // "?")\n    \(.function.description // .description // "")"' \
+          2>/dev/null || warn "No MCP tool definitions returned."
+        printf '\n'
+      fi ;;
+    add)
+      local label="" target="" extra="" jsonflag=0
+      local -a extra_args=()
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) jsonflag=1; shift ;;
+          --label) label="${2:-}"; shift 2 ;;
+          --target) target="${2:-}"; shift 2 ;;
+          --args) extra="${2:-}"; shift 2 ;;
+          -*) if [[ -n "$label" && -n "$target" ]]; then
+                extra_args+=("$1"); shift
+              else
+                err "unknown option: $1"; return 2
+              fi ;;
+          *) if [[ -z "$label" ]]; then label="$1"
+             elif [[ -z "$target" ]]; then target="$1"
+             else extra_args+=("$1"); fi
+             shift ;;
+        esac
+      done
+      [[ -n "$target" ]] || { err 'usage: aistack mcp add <label> <command-or-url> [args...]'; return 2; }
+      local payload
+      if (( ${#extra_args[@]} > 0 )); then
+        local args_json
+        args_json=$(printf '%s\n' "${extra_args[@]}" | jq -R . | jq -s .)
+        payload=$(jq -nc --arg label "$label" --arg target "$target" --argjson args "$args_json" '{label:$label,target:$target,args:$args}')
+      elif [[ -n "$extra" ]]; then
+        payload=$(jq -nc --arg label "$label" --arg target "$target" --arg args "$extra" '{label:$label,target:$target,args:$args}')
+      else
+        payload=$(jq -nc --arg label "$label" --arg target "$target" '{label:$label,target:$target}')
+      fi
+      local response
+      response=$(mcp_call add "$payload") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "MCP server not added"' 2>/dev/null)"
+        return 1
+      }
+      if (( jsonflag )); then printf '%s\n' "$response"; else
+        ok "Added MCP server $(printf '%s' "$response" | jq -r '.server.label // "MCP"') [$(printf '%s' "$response" | jq -r '.server.id // "?"')]"
+      fi ;;
+    remove|rm|enable|disable|toggle)
+      local target="" jsonflag=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) jsonflag=1; shift ;;
+          --target) target="${2:-}"; shift 2 ;;
+          *) target="$1"; shift ;;
+        esac
+      done
+      [[ -n "$target" ]] || { err "usage: aistack mcp $action <id|label>"; return 2; }
+      local op="$action"; [[ "$op" == "rm" ]] && op="remove"
+      local payload response
+      payload=$(jq -nc --arg target "$target" '{target:$target}')
+      response=$(mcp_call "$op" "$payload") || {
+        err "$(printf '%s' "$response" | jq -r '.error // "MCP update failed"' 2>/dev/null)"
+        return 1
+      }
+      if (( jsonflag )); then printf '%s\n' "$response"; else
+        case "$op" in
+          remove) ok "Removed MCP server $(printf '%s' "$response" | jq -r '.removed.label // "MCP"')" ;;
+          enable) ok "Enabled MCP server $(printf '%s' "$response" | jq -r '.server.label // "MCP"')" ;;
+          disable) ok "Disabled MCP server $(printf '%s' "$response" | jq -r '.server.label // "MCP"')" ;;
+          toggle) ok "MCP server $(printf '%s' "$response" | jq -r '.server.label // "MCP"') is now $(printf '%s' "$response" | jq -r 'if .server.enabled then "enabled" else "disabled" end')" ;;
+        esac
+      fi ;;
+    detect)
+      local jsonflag=0
+      [[ "${1:-}" == "--json" ]] && jsonflag=1
+      local response
+      response=$(mcp_call detect '{}') || {
+        err "$(printf '%s' "$response" | jq -r '.error // "MCP detection failed"' 2>/dev/null)"
+        return 1
+      }
+      if (( jsonflag )); then
+        printf '%s\n' "$response"
+      else
+        local added
+        added=$(printf '%s' "$response" | jq -r '.added | length' 2>/dev/null || echo 0)
+        if [[ "${added:-0}" -gt 0 ]]; then
+          ok "Added $added MCP server(s): $(printf '%s' "$response" | jq -r '[.added[].label] | join(", ")')"
+        else
+          say "No new MCP servers found."
+        fi
+      fi ;;
+    *)
+      err "usage: aistack mcp [list [--json] | tools [--json] | add <label> <command-or-url> [args...] | enable|disable|toggle|remove <id|label> | detect [--json]]"
+      return 2 ;;
+  esac
+}
+
+# ── API profiles / model source ────────────────────────────────────────────
+api_call() {
+  local op="$1" payload="${2:-{\}}" gtk
+  gtk=$(gtk_bin) || { printf '{"ok":false,"error":"Rosark helper not found"}'; return 1; }
+  printf '%s' "$payload" | "$gtk" --api-cli "$op"
+}
+
+api_result_error() {
+  printf '%s' "$1" | jq -r '.error // .message // empty' 2>/dev/null
+}
+
+cmd_api() {
+  local action="${1:-list}"
+  if [[ $# -gt 0 ]]; then shift; fi
+  if [[ "$action" == "--json" ]]; then action="list"; set -- --json; fi
+  case "$action" in
+    list|show|profiles)
+      local jsonflag=0 arg
+      for arg in "$@"; do [[ "$arg" == "--json" ]] && jsonflag=1; done
+      local response
+      response=$(api_call list '{}') || {
+        err "$(printf '%s' "$response" | jq -r '.error // "Could not read API profiles"' 2>/dev/null)"
+        return 1
+      }
+      if (( jsonflag )); then
+        printf '%s\n' "$response"
+        return 0
+      fi
+      local source
+      source=$(printf '%s' "$response" | jq -r '.source // "local"')
+      printf '\n%sAPI profiles%s · source: %s%s%s\n' "$B" "$R" "$(
+        [[ "$source" == "api" ]] && printf 'External API' || printf 'Local models'
+      )" "$D" "$R"
+      local count
+      count=$(printf '%s' "$response" | jq -r '.profiles | length' 2>/dev/null || echo 0)
+      if [[ "${count:-0}" -gt 0 ]]; then
+        printf '%s' "$response" | jq -r '.profiles[] |
+          [(.active // false), (.id // ""), (.label // "API"), (.base // ""),
+           (.model // "—"), (if .vision then "vision" else "" end),
+           (if .has_key then "key set" else "no key" end)] | @tsv' |
+        while IFS=$'\t' read -r active id label base model vision key; do
+          [[ "$active" == "true" ]] && active="●" || active=" "
+          printf '  %s %-14s %-20s %-30s %s%s\n' \
+            "$active" "$(trunch "$id" 14)" "$(trunch "$label" 20)" \
+            "$(trunch "$model" 30)" "$(trunch "$base" 36)" \
+            "${vision:+ · $vision}${key:+ · $key}"
+        done
+      else
+        say "  No API profiles configured."
+      fi
+      printf '\n' ;;
+    source)
+      local source="${1:-}"
+      if [[ -z "$source" ]]; then
+        local response
+        response=$(api_call list '{}')
+        printf 'source=%s\n' "$(printf '%s' "$response" | jq -r '.source // "local"')"
+        return 0
+      fi
+      case "${source,,}" in
+        local|api) ;;
+        *) err "source must be local or api"; return 2 ;;
+      esac
+      local payload response
+      payload=$(jq -nc --arg source "${source,,}" '{source:$source}')
+      response=$(api_call source "$payload") || {
+        err "$(api_result_error "$response")"; return 1
+      }
+      if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+        err "$(api_result_error "$response")"; return 1
+      fi
+      ok "Model source set to $([[ "${source,,}" == api ]] && printf 'External API' || printf 'Local models')" ;;
+    add)
+      local label="" base="" model="" key="" vision=0 jsonflag=0
+      local -a pos=()
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) jsonflag=1; shift ;;
+          --label) label="${2:-}"; shift 2 ;;
+          --base) base="${2:-}"; shift 2 ;;
+          --model) model="${2:-}"; shift 2 ;;
+          --key) key="${2:-}"; shift 2 ;;
+          --vision) vision=1; shift ;;
+          -*) err "unknown option: $1"; return 2 ;;
+          *) pos+=("$1"); shift ;;
+        esac
+      done
+      [[ -z "$label" && ${#pos[@]} -ge 1 ]] && label="${pos[0]}"
+      [[ -z "$base" && ${#pos[@]} -ge 2 ]] && base="${pos[1]}"
+      [[ -z "$model" && ${#pos[@]} -ge 3 ]] && model="${pos[2]}"
+      [[ -z "$key" && ${#pos[@]} -ge 4 ]] && key="${pos[3]}"
+      [[ -n "$label" && -n "$base" && -n "$model" ]] || {
+        err 'usage: aistack api add <label> <base-url> <model> [--key KEY] [--vision]'
+        return 2
+      }
+      local payload response
+      payload=$(jq -nc --arg label "$label" --arg base "$base" \
+        --arg model "$model" --arg key "$key" --argjson vision "$vision" \
+        '{label:$label,base:$base,model:$model,key:$key,vision:$vision}')
+      response=$(api_call add "$payload") || { err "$(api_result_error "$response")"; return 1; }
+      if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+        err "$(api_result_error "$response")"; return 1
+      fi
+      if (( jsonflag )); then printf '%s\n' "$response"; else
+        ok "Added API profile $(printf '%s' "$response" | jq -r '.profile.label // "API"') [$(printf '%s' "$response" | jq -r '.profile.id // "?"')] and made it active"
+      fi ;;
+    edit)
+      local target="" label="" base="" model="" keyval="" vision="" label_set=0 base_set=0 model_set=0 key_set=0 vision_set=0 jsonflag=0
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --json) jsonflag=1; shift ;;
+          --target) target="${2:-}"; shift 2 ;;
+          --label) label="${2:-}"; label_set=1; shift 2 ;;
+          --base) base="${2:-}"; base_set=1; shift 2 ;;
+          --model) model="${2:-}"; model_set=1; shift 2 ;;
+          --key) keyval="${2:-}"; key_set=1; shift 2 ;;
+          --clear-key) keyval=""; key_set=1; shift ;;
+          --vision) vision="${2:-true}"; vision_set=1; shift 2 ;;
+          --no-vision) vision="false"; vision_set=1; shift ;;
+          -*) err "unknown option: $1"; return 2 ;;
+          *) target="$1"; shift ;;
+        esac
+      done
+      [[ -n "$target" ]] || { err "usage: aistack api edit <id|label> [--label L] [--base URL] [--model M] [--key KEY|--clear-key] [--vision on|off]"; return 2; }
+      local jqargs=() filter='{target:$target'
+      jqargs+=(--arg target "$target")
+      if (( label_set )); then filter+=',label:$label'; jqargs+=(--arg label "$label"); fi
+      if (( base_set )); then filter+=',base:$base'; jqargs+=(--arg base "$base"); fi
+      if (( model_set )); then filter+=',model:$model'; jqargs+=(--arg model "$model"); fi
+      if (( key_set )); then filter+=',key:$key'; jqargs+=(--arg key "$keyval"); fi
+      if (( vision_set )); then
+        local vbool
+        vbool=$(parse_bool "$vision") || { err "--vision expects on|off"; return 2; }
+        filter+=',vision:$vision'; jqargs+=(--argjson vision "$vbool")
+      fi
+      filter+='}'
+      local payload response
+      payload=$(jq -nc "${jqargs[@]}" "$filter")
+      response=$(api_call edit "$payload") || { err "$(api_result_error "$response")"; return 1; }
+      if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+        err "$(api_result_error "$response")"; return 1
+      fi
+      if (( jsonflag )); then printf '%s\n' "$response"; else
+        ok "Updated API profile $(printf '%s' "$response" | jq -r '.profile.label // "API"')"
+      fi ;;
+    use|select|active)
+      local target="${1:-}"
+      [[ -n "$target" ]] || { err "usage: aistack api use <id|label>"; return 2; }
+      local payload response
+      payload=$(jq -nc --arg target "$target" '{target:$target}')
+      response=$(api_call use "$payload") || { err "$(api_result_error "$response")"; return 1; }
+      if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+        err "$(api_result_error "$response")"; return 1
+      fi
+      ok "Active API profile: $(printf '%s' "$response" | jq -r '.profile.label // "API"')" ;;
+    remove|rm)
+      local target="${1:-}"
+      [[ -n "$target" ]] || { err "usage: aistack api remove <id|label>"; return 2; }
+      local payload response
+      payload=$(jq -nc --arg target "$target" '{target:$target}')
+      response=$(api_call remove "$payload") || { err "$(api_result_error "$response")"; return 1; }
+      if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+        err "$(api_result_error "$response")"; return 1
+      fi
+      ok "Removed API profile: $target" ;;
+    detect)
+      local jsonflag=0
+      [[ "${1:-}" == "--json" ]] && jsonflag=1
+      local response
+      response=$(api_call detect '{}') || true
+      if (( jsonflag )); then printf '%s\n' "$response"; return 0; fi
+      if printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+        local count
+        count=$(printf '%s' "$response" | jq -r '.models | length')
+        ok "$(printf '%s' "$response" | jq -r '.message // "Connected"')"
+        printf '%s' "$response" | jq -r '.models[] | "  " + .'
+      else
+        err "$(api_result_error "$response")"
+        return 1
+      fi ;;
+    *)
+      err "usage: aistack api [list [--json] | source [local|api] | add <label> <base> <model> [--key KEY] [--vision] | edit <id|label> ... | use <id|label> | remove <id|label> | detect [--json]]"
+      return 2 ;;
+  esac
+}
+
+# ── endpoints ──────────────────────────────────────────────────────────────
+cmd_endpoints() {
+  local action="${1:-show}"
+  if [[ $# -gt 0 ]]; then shift; fi
+  if [[ "$action" == "--json" ]]; then action="show"; set -- --json; fi
+  case "$action" in
+    show|list|"")
+      local jsonflag=0 arg
+      for arg in "$@"; do [[ "$arg" == "--json" ]] && jsonflag=1; done
+      local lm="http://${LM_HOST}:${LM_PORT}/v1"
+      local hm="http://${HERMES_HOST}:${HERMES_PORT}/v1"
+      local lu strata gpt ext
+      lu=$(lu_api_base); strata=$(strata_api_base); gpt=$(gpt4all_api_base)
+      ext=$(external_api_info_json)
+      if (( jsonflag )); then
+        jq -n \
+          --arg lm "$lm" --arg hm "$hm" --arg lu "$lu" \
+          --arg strata "$strata" --arg gpt "$gpt" \
+          --argjson lu_token "$( [[ -n "$(cfg_get lu_api_token '')" ]] && printf true || printf false )" \
+          --argjson strata_token "$( [[ -n "$(strata_api_key)" ]] && printf true || printf false )" \
+          --argjson gpt_token "$( [[ -n "$(cfg_get gpt4all_api_key '')" ]] && printf true || printf false )" \
+          --argjson external "$ext" \
+          '{endpoints:{lmstudio:$lm,hermes:$hm,locallyuncensored:$lu,strata:$strata,gpt4all:$gpt},
+            tokens:{locallyuncensored:$lu_token,strata:$strata_token,gpt4all:$gpt_token},
+            external_api:$external}'
+        return 0
+      fi
+      printf '\n%sEndpoints%s\n' "$B" "$R"
+      printf '  LM Studio           : %s\n' "$lm"
+      printf '  Hermes              : %s\n' "$hm"
+      printf '  Locally Uncensored  : %s %s(token %s)%s\n' "$lu" "$D" \
+        "$( [[ -n "$(cfg_get lu_api_token '')" ]] && printf set || printf unset )" "$R"
+      printf '  Strata              : %s %s(token %s)%s\n' "$strata" "$D" \
+        "$( [[ -n "$(strata_api_key)" ]] && printf set || printf unset )" "$R"
+      printf '  GPT4All             : %s %s(token %s)%s\n' "$gpt" "$D" \
+        "$( [[ -n "$(cfg_get gpt4all_api_key '')" ]] && printf set || printf unset )" "$R"
+      if printf '%s' "$ext" | jq -e '.profiles | length > 0' >/dev/null 2>&1; then
+        printf '  External API        : %s · source %s\n' \
+          "$(printf '%s' "$ext" | jq -r '.base // "—"')" \
+          "$(printf '%s' "$ext" | jq -r 'if .enabled then "API" else "Local" end')"
+      else
+        printf '  External API        : not configured\n'
+      fi
+      printf '\n' ;;
+    set)
+      local which="${1:-}" url="${2:-}"
+      [[ -n "$which" && $# -ge 2 ]] || { err "usage: aistack endpoints set <lu|strata|gpt4all> <base-url|default>"; return 2; }
+      local key label
+      case "${which,,}" in
+        lu|locallyuncensored|locally-uncensored) key="lu_api_base"; label="Locally Uncensored" ;;
+        strata|strata-api) key="strata_api_base"; label="Strata" ;;
+        gpt4all|gpt) key="gpt4all_api_base"; label="GPT4All" ;;
+        *) err "only lu, strata and gpt4all endpoints are configurable here"; return 2 ;;
+      esac
+      if [[ "$url" == "default" || "$url" == "reset" ]]; then
+        url=""; [[ "$key" == "lu_api_base" ]] && url="http://127.0.0.1:8129/v1"
+      elif [[ "$url" != http://* && "$url" != https://* ]]; then
+        err "base URL must start with http:// or https://"; return 2
+      fi
+      config_set_string "$key" "$(trim_api_url "$url")" || return 1
+      ok "$label endpoint set" ;;
+    token|key)
+      local which="${1:-}" value="${2:-}" mode="${3:-}"
+      [[ -n "$which" ]] || { err "usage: aistack endpoints token <lu|strata|gpt4all> [value|--clear]"; return 2; }
+      local key label
+      case "${which,,}" in
+        lu|locallyuncensored|locally-uncensored) key="lu_api_token"; label="Locally Uncensored" ;;
+        strata|strata-api) key="strata_api_key"; label="Strata" ;;
+        gpt4all|gpt) key="gpt4all_api_key"; label="GPT4All" ;;
+        *) err "only lu, strata and gpt4all tokens are configurable here"; return 2 ;;
+      esac
+      if [[ "$value" == "--clear" || "$value" == "clear" || "$mode" == "--clear" ]]; then
+        value=""
+      elif [[ -z "$value" ]]; then
+        if [[ -t 0 ]]; then
+          IFS= read -r -s -p "$label token (leave blank to clear): " value
+          printf '\n'
+        else
+          err "token value required (or use --clear)"; return 2
+        fi
+      fi
+      config_set_string "$key" "$value" || return 1
+      if [[ -z "$value" ]]; then ok "$label token cleared"; else ok "$label token updated"; fi ;;
+    *)
+      err "usage: aistack endpoints [show [--json] | set <lu|strata|gpt4all> <url|default> | token <lu|strata|gpt4all> [value|--clear]]"
+      return 2 ;;
+  esac
+}
+
+# ── preferences ────────────────────────────────────────────────────────────
+cmd_prefs() {
+  local action="${1:-show}"
+  if [[ $# -gt 0 ]]; then shift; fi
+  if [[ "$action" == "--json" ]]; then action="show"; set -- --json; fi
+  case "$action" in
+    show|list|"")
+      local jsonflag=0 arg
+      for arg in "$@"; do [[ "$arg" == "--json" ]] && jsonflag=1; done
+      if (( jsonflag )); then
+        jq '{default_task:(.default_task // "auto"),
+             temperature:(.temperature // 0.7),
+             max_tokens:(.max_tokens // 8192),
+             disable_reasoning:(.disable_reasoning // false),
+             system_prompt:(.system_prompt // ""),
+             tuning_mode:((.tuning // {}).mode // "auto"),
+             model_source:(.model_source // "local")}' "$CONFIG_FILE"
+        return 0
+      fi
+      printf '\n%sPreferences%s\n' "$B" "$R"
+      printf '  Task             : %s\n' "$(cfg_get default_task auto)"
+      printf '  Temperature      : %s\n' "$(cfg_get temperature 0.7)"
+      printf '  Max output tokens: %s\n' "$(cfg_get max_tokens 8192)"
+      printf '  Disable reasoning: %s\n' "$(cfg_get disable_reasoning false)"
+      printf '  Model source     : %s\n' "$(cfg_get model_source local)"
+      printf '  Tuning mode      : %s\n' "$(jq -r '(.tuning // {}).mode // "auto"' "$CONFIG_FILE" 2>/dev/null)"
+      printf '  System prompt    : %s\n' "$(trunch "$(cfg_get system_prompt '')" 90)"
+      printf '\n' ;;
+    get)
+      local key="${1:-}"
+      [[ -n "$key" ]] || { err "usage: aistack prefs get <key>"; return 2; }
+      case "$key" in
+        default_task|temperature|max_tokens|disable_reasoning|system_prompt)
+          cfg_get "$key" ""; printf '\n' ;;
+        *) err "unknown CLI preference: $key"; return 2 ;;
+      esac ;;
+    set)
+      local key="${1:-}" value="${2:-}"
+      [[ -n "$key" && $# -ge 2 ]] || { err "usage: aistack prefs set <default_task|temperature|max_tokens|disable_reasoning|system_prompt> <value>"; return 2; }
+      case "$key" in
+        default_task)
+          case "${value,,}" in
+            auto|general|code|quick|reasoning|vision) value="${value,,}" ;;
+            *) err "task must be auto, general, code, quick, reasoning or vision"; return 2 ;;
+          esac
+          config_set_string "$key" "$value" || return 1 ;;
+        temperature)
+          local num
+          num=$(jq -en --arg v "$value" 'try ($v | tonumber) catch empty' 2>/dev/null)
+          [[ -n "$num" ]] || { err "temperature must be a number"; return 2; }
+          if ! awk -v n="$num" 'BEGIN{exit !(n>=0 && n<=2)}'; then
+            err "temperature must be between 0 and 2"; return 2
+          fi
+          config_set_json "$key" "$num" || return 1 ;;
+        max_tokens)
+          [[ "$value" =~ ^[0-9]+$ && "$value" -ge 1 ]] || { err "max_tokens must be a positive integer"; return 2; }
+          config_set_json "$key" "$value" || return 1 ;;
+        disable_reasoning)
+          local b; b=$(parse_bool "$value") || { err "disable_reasoning must be on|off"; return 2; }
+          config_set_json "$key" "$b" || return 1 ;;
+        system_prompt)
+          config_set_string "$key" "$value" || return 1 ;;
+        *) err "unknown CLI preference: $key"; return 2 ;;
+      esac
+      ok "$key updated" ;;
+    *)
+      err "usage: aistack prefs [show [--json] | get <key> | set <key> <value>]"
+      return 2 ;;
+  esac
+}
+
+# ── model tuning ───────────────────────────────────────────────────────────
+tuning_json() {
+  local gtk
+  gtk=$(gtk_bin) || return 1
+  "$gtk" --tuning-json 2>/dev/null
+}
+
+cmd_tuning() {
+  local action="${1:-show}"
+  if [[ $# -gt 0 ]]; then shift; fi
+  if [[ "$action" == "--json" ]]; then action="show"; set -- --json; fi
+  local gtk
+  gtk=$(gtk_bin) || { err "Rosark helper not found"; return 1; }
+  case "$action" in
+    show|list|"")
+      local jsonflag=0 arg
+      for arg in "$@"; do [[ "$arg" == "--json" ]] && jsonflag=1; done
+      local response
+      response=$(tuning_json) || { err "Could not read tuning data"; return 1; }
+      local tuning_cfg
+      tuning_cfg=$(jq '.tuning // {mode:"auto",overrides:{}}' "$CONFIG_FILE")
+      if (( jsonflag )); then
+        printf '%s' "$response" | jq --argjson tuning "$tuning_cfg" '. + {tuning:$tuning}'
+        return 0
+      fi
+      local mode
+      mode=$(printf '%s' "$tuning_cfg" | jq -r '.mode // "auto"')
+      printf '\n%sModel tuning%s · mode: %s%s%s\n' "$B" "$R" "$mode" "$D" "$R"
+      printf '%s' "$response" | jq -r '.hardware | "  Hardware: \(.gpu // "—") · \(.vram_gb // 0) GB VRAM · \(.ram_gb // 0) GB RAM · \(.cpu // 0) threads"' 2>/dev/null
+      printf '\n%sRecommended settings%s\n' "$B" "$R"
+      local count
+      count=$(printf '%s' "$response" | jq -r '.models | length' 2>/dev/null || echo 0)
+      if [[ "${count:-0}" -gt 0 ]]; then
+        printf '%s' "$response" | jq -r '.models | to_entries[] |
+          "  \(.key)\n    context \(.value.context) · GPU \(
+            if (.value.gpu | type) == "string" then .value.gpu
+            elif ((.value.gpu | tonumber) >= 0.999) then "max"
+            elif ((.value.gpu | tonumber) <= 0.001) then "off"
+            else (((.value.gpu | tonumber) * 100 | round) | tostring) + "%" end
+          ) · \(.value.parallel) parallel · \(.value.ttl)s TTL"' 2>/dev/null || true
+      else
+        say "  No models available to recommend settings for."
+      fi
+      local overrides
+      overrides=$(printf '%s' "$tuning_cfg" | jq -r '.overrides // {} | to_entries[]? |
+        "  \(.key): context \(.value.context // "—") · GPU \(.value.gpu // "—") · \(.value.parallel // "—") parallel · \(.value.ttl // "—")s TTL"')
+      if [[ -n "$overrides" ]]; then
+        printf '\n%sManual overrides%s\n%s\n' "$B" "$R" "$overrides"
+      fi
+      printf '\n' ;;
+    mode)
+      local mode="${1:-}"
+      case "${mode,,}" in
+        auto|manual) mode="${mode,,}" ;;
+        *) err "usage: aistack tuning mode auto|manual"; return 2 ;;
+      esac
+      local tmp
+      tmp=$(mktemp) || return 1
+      if jq --arg mode "$mode" '.tuning = ((.tuning // {}) | .mode = $mode | .overrides = (.overrides // {}))' "$CONFIG_FILE" >"$tmp"; then
+        mv "$tmp" "$CONFIG_FILE"; ok "Tuning mode set to $mode"
+      else rm -f "$tmp"; err "Could not update tuning mode"; return 1; fi ;;
+    recommend)
+      local key="${1:-}"
+      [[ -n "$key" ]] || { err "usage: aistack tuning recommend <model-key>"; return 2; }
+      local response rec
+      response=$(tuning_json) || { err "Could not read tuning recommendations"; return 1; }
+      rec=$(printf '%s' "$response" | jq -c --arg k "$key" '.models[$k] // empty' 2>/dev/null)
+      if [[ -z "$rec" || "$rec" == "null" ]]; then
+        err "No recommendation found for model: $key"; return 1
+      fi
+      local override
+      override=$(printf '%s' "$rec" | jq -c '{context:.context,gpu:.gpu,parallel:.parallel,ttl:.ttl}')
+      local tmp
+      tmp=$(mktemp) || return 1
+      if jq --arg k "$key" --argjson o "$override" \
+        '.tuning = ((.tuning // {}) | .mode = "manual" | .overrides = ((.overrides // {}) | .[$k] = $o))' \
+        "$CONFIG_FILE" >"$tmp"; then
+        mv "$tmp" "$CONFIG_FILE"
+        ok "Saved recommended tuning for $key (manual mode)"
+      else rm -f "$tmp"; err "Could not save tuning"; return 1; fi ;;
+    set)
+      local key="${1:-}"
+      [[ -n "$key" ]] || { err "usage: aistack tuning set <model-key> [--context N] [--gpu max|off|0..1] [--parallel N] [--ttl N]"; return 2; }
+      shift
+      local jqargs=() filter='{context:$context,gpu:$gpu,parallel:$parallel,ttl:$ttl}'
+      local has_any=0 ctx_val="" gpu_val="" par_val="" ttl_val=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --context) ctx_val="${2:-}"; [[ "$ctx_val" =~ ^[0-9]+$ ]] || { err "--context expects an integer"; return 2; }; shift 2 ;;
+          --gpu)
+            gpu_val="${2:-}"; shift 2
+            [[ "$gpu_val" == "max" || "$gpu_val" == "off" || "$gpu_val" =~ ^[0-9]+([.][0-9]+)?$ ]] || { err "--gpu expects max, off or 0..1"; return 2; } ;;
+          --parallel) par_val="${2:-}"; [[ "$par_val" =~ ^[0-9]+$ ]] || { err "--parallel expects an integer"; return 2; }; shift 2 ;;
+          --ttl) ttl_val="${2:-}"; [[ "$ttl_val" =~ ^[0-9]+$ ]] || { err "--ttl expects an integer"; return 2; }; shift 2 ;;
+          *) err "unknown option: $1"; return 2 ;;
+        esac
+      done
+      local tmp
+      tmp=$(mktemp) || return 1
+      local jq_prog='.tuning = ((.tuning // {}) | .mode = "manual" | .overrides = ((.overrides // {}) | .[$k] = ((.[$k] // {}) + $patch)))'
+      local patch='{}'
+      [[ -n "$ctx_val" ]] && patch=$(printf '%s' "$patch" | jq -c --argjson v "$ctx_val" '. + {context:$v}')
+      if [[ -n "$gpu_val" ]]; then
+        if [[ "$gpu_val" == "max" || "$gpu_val" == "off" ]]; then
+          patch=$(printf '%s' "$patch" | jq -c --arg v "$gpu_val" '. + {gpu:$v}')
+        else
+          patch=$(printf '%s' "$patch" | jq -c --argjson v "$gpu_val" '. + {gpu:$v}')
+        fi
+      fi
+      [[ -n "$par_val" ]] && patch=$(printf '%s' "$patch" | jq -c --argjson v "$par_val" '. + {parallel:$v}')
+      [[ -n "$ttl_val" ]] && patch=$(printf '%s' "$patch" | jq -c --argjson v "$ttl_val" '. + {ttl:$v}')
+      if jq --arg k "$key" --argjson patch "$patch" "$jq_prog" "$CONFIG_FILE" >"$tmp"; then
+        mv "$tmp" "$CONFIG_FILE"; ok "Saved manual tuning for $key"
+      else rm -f "$tmp"; err "Could not save tuning"; return 1; fi ;;
+    apply)
+      local key="${1:-}"
+      [[ -n "$key" ]] || { err "usage: aistack tuning apply <model-key>"; return 2; }
+      local response rec override settings gpu ctx par
+      response=$(tuning_json) || { err "Could not read tuning recommendations"; return 1; }
+      rec=$(printf '%s' "$response" | jq -c --arg k "$key" '.models[$k] // empty' 2>/dev/null)
+      if [[ -z "$rec" || "$rec" == "null" ]]; then
+        err "No recommendation found for model: $key"; return 1
+      fi
+      override=$(jq -c --arg k "$key" 'if ((.tuning // {}).mode // "auto") == "manual" then ((.tuning.overrides // {})[$k] // {}) else {} end' "$CONFIG_FILE")
+      settings=$(jq -nc --argjson rec "$rec" --argjson ov "$override" '$rec * $ov')
+      ctx=$(printf '%s' "$settings" | jq -r '.context // 8192')
+      gpu=$(printf '%s' "$settings" | jq -r '.gpu // "max"')
+      par=$(printf '%s' "$settings" | jq -r '.parallel // 1')
+      info "Applying tuning for $key: context $ctx · GPU $gpu · $par parallel"
+      cmd_load "$key" --gpu "$gpu" -c "$ctx" --parallel "$par" ;;
+    *)
+      err "usage: aistack tuning [show [--json] | mode auto|manual | recommend <model> | set <model> [--context N] [--gpu VAL] [--parallel N] [--ttl N] | apply <model>]"
+      return 2 ;;
+  esac
+}
+
+# ── diagnostics / factory reset ─────────────────────────────────────────────
+cmd_diagnostics() {
+  local jsonflag=0
+  [[ "${1:-}" == "--json" ]] && jsonflag=1
+  local gtk; gtk=$(gtk_bin) && gtk="$(command -v "$gtk")" || gtk="missing"
+  local sessions_count=0 mcp_count=0
+  if [[ "$gtk" != "missing" ]]; then
+    sessions_count=$("$gtk" --sessions-json aistack 2>/dev/null | jq -r '.sessions | length' 2>/dev/null || echo 0)
+  fi
+  mcp_count=$(jq -r '(.mcp_servers // []) | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
+  if (( jsonflag )); then
+    jq -n \
+      --arg version "$VERSION" --arg os "$(uname -srm)" --arg shell "${SHELL:-}" \
+      --arg home "$HOME" --arg config "$CONFIG_FILE" --arg gtk "$gtk" \
+      --arg tray "$(command -v "$TRAY_BIN" 2>/dev/null || printf '%s' "$TRAY_BIN")" \
+      --argjson sessions "${sessions_count:-0}" --argjson mcp "${mcp_count:-0}" \
+      --arg source "$(cfg_get model_source local)" \
+      --arg task "$(cfg_get default_task auto)" \
+      '{version:$version,os:$os,shell:$shell,home:$home,config:$config,
+        gui_helper:$gtk,tray:$tray,sessions:$sessions,mcp_servers:$mcp,
+        model_source:$source,default_task:$task}'
+    return 0
+  fi
+  printf '\n%sRosark diagnostics%s\n\n' "$B" "$R"
+  printf '  Version         : %s\n' "$VERSION"
+  printf '  System          : %s\n' "$(uname -srm)"
+  printf '  Config          : %s\n' "$CONFIG_FILE"
+  printf '  GUI helper      : %s\n' "$gtk"
+  printf '  Tray helper     : %s\n' "$(command -v "$TRAY_BIN" 2>/dev/null || printf '%s' "$TRAY_BIN")"
+  printf '  Model source    : %s\n' "$(cfg_get model_source local)"
+  printf '  Default task    : %s\n' "$(cfg_get default_task auto)"
+  printf '  Local sessions  : %s\n' "${sessions_count:-0}"
+  printf '  MCP servers     : %s\n' "${mcp_count:-0}"
+  printf '  Dependencies    : '
+  local dep missing=0
+  for dep in opencode lms hermes jq curl whiptail electron python3; do
+    if have "$dep"; then printf '%s✓%s ' "$GRN" "$R"; else printf '%s✗%s ' "$RED" "$R"; missing=$((missing+1)); fi
+  done
+  printf '\n'
+  printf '  Missing tools   : %s\n\n' "$missing"
+}
+
+cmd_reset() {
+  local yes=0 arg
+  for arg in "$@"; do
+    case "$arg" in
+      --yes|-y) yes=1 ;;
+      -h|--help) say "usage: aistack reset [--yes]"; return 0 ;;
+      *) err "unknown option: $arg"; return 2 ;;
+    esac
+  done
+  if (( ! yes )); then
+    if [[ -t 0 ]]; then
+      local answer=""
+      if have whiptail; then
+        if whiptail --title "Factory reset Rosark?" --yesno \
+          "This will permanently erase all settings, appearance profiles, front frame layers, saved sessions, chats, custom libraries and cached state.\n\nThis cannot be undone." \
+          15 74; then
+          yes=1
+        fi
+      else
+        printf 'Factory reset Rosark? This erases all settings, sessions, chats and caches. [y/N] '
+        read -r answer || answer=""
+        case "${answer,,}" in y|yes) yes=1 ;; esac
+      fi
+    else
+      err "factory reset requires confirmation; pass --yes"
+      return 2
+    fi
+  fi
+  (( yes )) || { info "Factory reset cancelled"; return 0; }
+  local gtk
+  gtk=$(gtk_bin) || { err "Rosark helper not found"; return 1; }
+  info "Closing Rosark and tray before reset…"
+  pkill -f '[a]istack-gtk' >/dev/null 2>&1 || true
+  pkill -f "$TRAY_BIN" >/dev/null 2>&1 || true
+  local response
+  response=$("$gtk" --factory-reset-json) || { err "Factory reset failed"; return 1; }
+  if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+    err "Factory reset failed"; return 1
+  fi
+  ok "Factory reset complete — settings, profiles, frame layers, sessions, chats and caches were cleared."
+  say "Start again with: aistack up   (or open the GUI with: aistack ui aistack)"
+}
+
+# ── interactive menu ──────────────────────────────────────────────────────
+wt_menu() {
+  local title="$1" text="$2" height="$3" width="$4" list_height="$5"
+  shift 5
+  whiptail --title "$title" --menu "$text" "$height" "$width" "$list_height" "$@" 3>&1 1>&2 2>&3
+}
+wt_input() {
+  local title="$1" text="$2" default="${3:-}"
+  whiptail --title "$title" --inputbox "$text" 12 78 "$default" 3>&1 1>&2 2>&3
+}
+wt_password() {
+  local title="$1" text="$2"
+  whiptail --title "$title" --passwordbox "$text" 12 78 3>&1 1>&2 2>&3
+}
+wt_yesno() {
+  local title="$1" text="$2"
+  shift 2
+  whiptail --title "$title" "$@" --yesno "$text" 15 76 3>&1 1>&2 2>&3
+}
+pause_menu() {
+  [[ -t 0 ]] && read -r -p "Press Enter to return…" _ || true
+}
+
+menu_load() {
+  local key
+  key=$(wt_input "Load LM Studio model" \
+    "Model key (see: lms ls). Examples:\n  openai/gpt-oss-20b@mxfp4\n  qwen/qwen3.5-9b" "") || return 0
+  [[ -n "$key" ]] && cmd_load "$key"
+}
+
+menu_pick_source() {
+  local title="${1:-Select source}"
+  wt_menu "$title" "Choose which app's sessions to use" 17 66 9 \
+    aistack "Rosark" \
+    opencode "OpenCode" \
+    lmstudio "LM Studio" \
+    lu "Locally Uncensored" \
+    hermes "Hermes" \
+    strata "Strata" \
+    gpt4all "GPT4All"
+}
+
+menu_pick_session() {
+  local source="${1:-aistack}" gtk
+  gtk=$(gtk_bin) || return 1
+  local response args=() id title
+  response=$("$gtk" --sessions-json "$source" 2>/dev/null) || return 1
+  while IFS=$'\t' read -r id title; do
+    [[ -n "$id" ]] || continue
+    args+=("$id" "$title")
+  done < <(printf '%s' "$response" | jq -r '.sessions[]? |
+    [(.id // ""), (((.title // "Untitled session") | gsub("[\\n\\t]"; " ")) +
+      "  ·  " + (((.count // .messages // 0) | tostring)) + " messages")] | @tsv')
+  (( ${#args[@]} > 0 )) || return 1
+  wt_menu "Select session" "Source: $source" 24 86 14 "${args[@]}"
+}
+
+menu_pick_mcp_target() {
+  local response args=() id label state desc
+  response=$(mcp_call list '{}' 2>/dev/null) || return 1
+  while IFS=$'\t' read -r id label state; do
+    [[ -n "$id" ]] || continue
+    if [[ "$state" == "false" ]]; then desc="disabled"; else desc="enabled"; fi
+    args+=("$id" "$label  ($desc)")
+  done < <(printf '%s' "$response" | jq -r '.servers[]? |
+    [(.id // ""), (.label // "MCP"), ((.enabled // true) | tostring)] | @tsv')
+  (( ${#args[@]} > 0 )) || return 1
+  wt_menu "Select MCP server" "Choose a configured MCP server" 20 78 11 "${args[@]}"
+}
+
+menu_pick_api_profile() {
+  local response args=() id label active desc
+  response=$(api_call list '{}' 2>/dev/null) || return 1
+  while IFS=$'\t' read -r id label active model; do
+    [[ -n "$id" ]] || continue
+    if [[ "$active" == "true" ]]; then desc="● active"; else desc=""; fi
+    args+=("$id" "$label  ·  ${model:-no model}  ${desc}")
+  done < <(printf '%s' "$response" | jq -r '.profiles[]? |
+    [(.id // ""), (.label // "API"), ((.active // false) | tostring), (.model // "")] | @tsv')
+  (( ${#args[@]} > 0 )) || return 1
+  wt_menu "Select API profile" "Choose an API connection" 20 84 11 "${args[@]}"
+}
+
+menu_models() {
+  while true; do
+    local source
+    source=$(cfg_get model_source local)
+    local choice
+    choice=$(wt_menu "Models & backends" \
+      "Current model source: $source\nInspect models, load/unload LM Studio, manage source/API profiles and tuning." \
+      22 86 12 \
+      "1" "Show models / endpoints / API profiles" \
+      "2" "Load LM Studio model…" \
+      "3" "Unload all LM Studio models" \
+      "4" "Model source (Local / External API)…" \
+      "5" "API profiles…" \
+      "6" "Model tuning…" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) cmd_models; pause_menu ;;
+      2) menu_load; pause_menu ;;
+      3)
+        if lm_service_running; then lms unload --all 2>&1 | sed '/^$/d'; else info "LM Studio is not running"; fi
+        pause_menu ;;
+      4) menu_model_source; pause_menu ;;
+      5) menu_api_profiles ;;
+      6) menu_tuning ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_model_source() {
+  local current choice
+  current=$(cfg_get model_source local)
+  choice=$(wt_menu "Model source" "Current: $current\nLocal uses LM Studio/Hermes/LU/Strata/GPT4All.\nExternal API uses the active API profile." \
+    16 70 4 \
+    "local" "Local models" \
+    "api" "External API profile" \
+   ) || return 0
+  cmd_api source "$choice"
+}
+
+menu_chat_prefs() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Chat preferences" \
+      "CLI chat uses these shared GTK/CLI settings (plain-text terminal chat).\nGUI-only chat appearance, voice, avatar and vision options are omitted." \
+      22 86 11 \
+      "1" "Default task: $(cfg_get default_task auto)" \
+      "2" "Temperature: $(cfg_get temperature 0.7)" \
+      "3" "Max output tokens: $(cfg_get max_tokens 8192)" \
+      "4" "Disable reasoning: $(cfg_get disable_reasoning false)" \
+      "5" "System prompt…" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) menu_set_task; pause_menu ;;
+      2) prefs_prompt_set temperature "Temperature (0–2)" "$(cfg_get temperature 0.7)"; pause_menu ;;
+      3) prefs_prompt_set max_tokens "Max output tokens" "$(cfg_get max_tokens 8192)"; pause_menu ;;
+      4) menu_toggle_bool_pref disable_reasoning "Disable reasoning" "Ask models to skip step-by-step thinking"; pause_menu ;;
+      5) prefs_prompt_set system_prompt "System prompt" "$(cfg_get system_prompt '')"; pause_menu ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_chat() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Chat" \
+      "Headless CLI chat through the configured model/backends.\nTask: $(cfg_get default_task auto) · Source: $(cfg_get model_source local)" \
+      24 86 14 \
+      "1" "Ask once (current settings)…" \
+      "2" "Ask once with task…" \
+      "3" "Interactive chat — new session" \
+      "4" "Continue latest Rosark session" \
+      "5" "Continue a saved session…" \
+      "6" "Show models / endpoints" \
+      "7" "Chat preferences…" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1)
+        local prompt
+        prompt=$(wt_input "Ask the model" "Prompt:" "") || continue
+        [[ -n "$prompt" ]] && { cmd_ask "$prompt"; printf '\n'; }
+        pause_menu ;;
+      2)
+        local task prompt
+        task=$(wt_menu "Task" "Choose the task hint" 16 66 8 \
+          auto "Auto" general "General" code "Code" quick "Quick" reasoning "Reasoning" vision "Vision" \
+         ) || continue
+        prompt=$(wt_input "Ask the model" "Prompt (task: $task):" "") || continue
+        [[ -n "$prompt" ]] && { cmd_ask "$prompt" --task "$task"; printf '\n'; }
+        pause_menu ;;
+      3) cmd_chat new; pause_menu ;;
+      4) cmd_chat latest; pause_menu ;;
+      5)
+        local source id
+        source=$(menu_pick_source "Continue session") || continue
+        id=$(menu_pick_session "$source") || { info "No sessions found for $source"; pause_menu; continue; }
+        cmd_chat "$id"; pause_menu ;;
+      6) cmd_models; pause_menu ;;
+      7) menu_chat_prefs ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_sessions() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Sessions" \
+      "Browse Rosark/OpenCode/LM Studio/Locally Uncensored/Hermes/Strata/GPT4All sessions.\nNew/Import/Export/Fork/Merge/Rename/Continue match the GTK Sessions panel." \
+      25 88 16 \
+      "1" "List Rosark sessions" \
+      "2" "List recent sessions from all apps" \
+      "3" "Show session transcript…" \
+      "4" "Continue session in CLI chat…" \
+      "5" "New Rosark session…" \
+      "6" "Import session JSON…" \
+      "7" "Export session…" \
+      "8" "Fork session…" \
+      "9" "Merge two sessions…" \
+      "10" "Rename session…" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) cmd_sessions list; pause_menu ;;
+      2) cmd_sessions list --all; pause_menu ;;
+      3)
+        local source id
+        source=$(menu_pick_source "Show session") || continue
+        id=$(menu_pick_session "$source") || continue
+        cmd_sessions show --source "$source" "$id"; pause_menu ;;
+      4)
+        local source id
+        source=$(menu_pick_source "Continue session") || continue
+        id=$(menu_pick_session "$source") || continue
+        cmd_sessions continue --source "$source" "$id" --chat; pause_menu ;;
+      5)
+        local title
+        title=$(wt_input "New Rosark session" "Session title:" "New chat") || continue
+        cmd_sessions new "$title"; pause_menu ;;
+      6)
+        local path
+        path=$(wt_input "Import sessions" "Path to session JSON file:" "") || continue
+        [[ -n "$path" ]] && { cmd_sessions import "$path"; pause_menu; } ;;
+      7)
+        local source id path
+        source=$(menu_pick_source "Export session") || continue
+        id=$(menu_pick_session "$source") || continue
+        path=$(wt_input "Export session" "Output JSON file (blank = current folder):" "") || continue
+        if [[ -n "$path" ]]; then cmd_sessions export --source "$source" "$id" "$path"; else cmd_sessions export --source "$source" "$id"; fi
+        pause_menu ;;
+      8)
+        local source id title
+        source=$(menu_pick_source "Fork session") || continue
+        id=$(menu_pick_session "$source") || continue
+        title=$(wt_input "Fork session" "New session title (blank = Fork of …):" "") || continue
+        cmd_sessions fork --source "$source" "$id" "$title"; pause_menu ;;
+      9)
+        local source_a id_a source_b id_b
+        source_a=$(menu_pick_source "Merge — first session source") || continue
+        id_a=$(menu_pick_session "$source_a") || continue
+        source_b=$(menu_pick_source "Merge — second session source") || continue
+        id_b=$(menu_pick_session "$source_b") || continue
+        cmd_sessions merge --source-a "$source_a" --source-b "$source_b" "$id_a" "$id_b"; pause_menu ;;
+      10)
+        local source id title
+        source=$(menu_pick_source "Rename session") || continue
+        id=$(menu_pick_session "$source") || continue
+        title=$(wt_input "Rename session" "New title:" "") || continue
+        [[ -n "$title" ]] && { cmd_sessions rename --source "$source" "$id" "$title"; pause_menu; } ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_mcp() {
+  while true; do
+    local choice
+    choice=$(wt_menu "MCP servers & tools" \
+      "Model Context Protocol servers shared with the GTK app.\nAdd/remove/toggle/detect servers or inspect available tool definitions." \
+      24 86 15 \
+      "1" "List MCP servers" \
+      "2" "Show MCP tools" \
+      "3" "Add MCP server…" \
+      "4" "Enable/disable selected server" \
+      "5" "Remove selected server" \
+      "6" "Detect MCP servers from installed apps" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) cmd_mcp list; pause_menu ;;
+      2) cmd_mcp tools; pause_menu ;;
+      3)
+        local label target extra
+        label=$(wt_input "Add MCP server" "Name (e.g. Filesystem):" "") || continue
+        target=$(wt_input "Add MCP server" "Command or http(s) URL:" "") || continue
+        [[ -n "$target" ]] || continue
+        extra=$(wt_input "Add MCP server" "Extra arguments (optional):" "") || true
+        cmd_mcp add --label "$label" --target "$target" --args "$extra"; pause_menu ;;
+      4)
+        local target
+        target=$(menu_pick_mcp_target) || continue
+        cmd_mcp toggle "$target"; pause_menu ;;
+      5)
+        local target
+        target=$(menu_pick_mcp_target) || continue
+        if wt_yesno "Remove MCP server?" "Remove “$target” from the MCP server list?" --defaultno; then
+          cmd_mcp remove "$target"
+        fi
+        pause_menu ;;
+      6) cmd_mcp detect; pause_menu ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_api_profiles() {
+  while true; do
+    local active_id active_label source
+    source=$(cfg_get model_source local)
+    active_label=$("$(gtk_bin)" --api-cli list <<< '{}' 2>/dev/null | jq -r '.profiles[]? | select(.active == true) | .label' | head -1)
+    local choice
+    choice=$(wt_menu "API profiles" \
+      "Source: $source · Active profile: ${active_label:-none}\nEach profile keeps its own URL, key, model and image setting." \
+      23 88 13 \
+      "1" "List API profiles" \
+      "2" "Use Local models" \
+      "3" "Use External API profile" \
+      "4" "Add API profile…" \
+      "5" "Edit selected profile…" \
+      "6" "Remove selected profile…" \
+      "7" "Detect models from active API" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) cmd_api list; pause_menu ;;
+      2) cmd_api source local; pause_menu ;;
+      3)
+        local target
+        target=$(menu_pick_api_profile) || continue
+        cmd_api use "$target"; cmd_api source api; pause_menu ;;
+      4)
+        local label base model key vision_ans
+        label=$(wt_input "New API profile" "Profile name:" "API") || continue
+        base=$(wt_input "New API profile" "API base URL (e.g. https://api.openai.com/v1):" "") || continue
+        model=$(wt_input "New API profile" "API model:" "") || continue
+        key=$(wt_password "New API profile" "API key (optional; leave blank if none):") || true
+        if wt_yesno "API vision support" "Does this API model support images?" --defaultno; then vision_ans="--vision"; else vision_ans=""; fi
+        local args=(add --label "$label" --base "$base" --model "$model")
+        [[ -n "$key" ]] && args+=(--key "$key")
+        [[ -n "$vision_ans" ]] && args+=(--vision)
+        cmd_api "${args[@]}"; pause_menu ;;
+      5)
+        local target response label base model vision key
+        target=$(menu_pick_api_profile) || continue
+        response=$(api_call list '{}' 2>/dev/null)
+        label=$(printf '%s' "$response" | jq -r --arg id "$target" '.profiles[]? | select(.id == $id) | .label // ""')
+        base=$(printf '%s' "$response" | jq -r --arg id "$target" '.profiles[]? | select(.id == $id) | .base // ""')
+        model=$(printf '%s' "$response" | jq -r --arg id "$target" '.profiles[]? | select(.id == $id) | .model // ""')
+        vision=$(printf '%s' "$response" | jq -r --arg id "$target" '.profiles[]? | select(.id == $id) | (.vision // false)')
+        local nlabel nbase nmodel nkey
+        nlabel=$(wt_input "Edit API profile" "Profile name:" "$label") || continue
+        nbase=$(wt_input "Edit API profile" "API base URL:" "$base") || continue
+        nmodel=$(wt_input "Edit API profile" "API model:" "$model") || continue
+        nkey=$(wt_password "Edit API profile" "New API key (leave blank to keep current):") || true
+        local args=(edit "$target" --label "$nlabel" --base "$nbase" --model "$nmodel")
+        [[ -n "$nkey" ]] && args+=(--key "$nkey")
+        local vision_rc=1
+        if [[ "$vision" == "true" ]]; then
+          wt_yesno "API vision support" "Does this API model support images?" && vision_rc=0 || vision_rc=1
+        else
+          wt_yesno "API vision support" "Does this API model support images?" --defaultno && vision_rc=0 || vision_rc=1
+        fi
+        if (( vision_rc == 0 )); then args+=(--vision on); else args+=(--vision off); fi
+        cmd_api "${args[@]}"; pause_menu ;;
+      6)
+        local target
+        target=$(menu_pick_api_profile) || continue
+        if wt_yesno "Remove API profile?" "Remove this API profile and its saved URL, key and model?" --defaultno; then
+          cmd_api remove "$target"
+        fi
+        pause_menu ;;
+      7) cmd_api detect; pause_menu ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_endpoints_api() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Endpoints & API profiles" \
+      "Local endpoints and external OpenAI-compatible API profiles.\nTokens are stored in config.json and never printed." \
+      26 90 16 \
+      "1" "Show endpoints" \
+      "2" "Locally Uncensored base URL…" \
+      "3" "Locally Uncensored token…" \
+      "4" "Strata base URL…" \
+      "5" "Strata token…" \
+      "6" "GPT4All base URL…" \
+      "7" "GPT4All token…" \
+      "8" "Clear a token…" \
+      "9" "API profiles…" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) cmd_endpoints; pause_menu ;;
+      2) endpoints_menu_set lu "Locally Uncensored" "$(lu_api_base)"; pause_menu ;;
+      3) endpoints_menu_token lu "Locally Uncensored"; pause_menu ;;
+      4) endpoints_menu_set strata "Strata" "$(strata_api_base)"; pause_menu ;;
+      5) endpoints_menu_token strata "Strata"; pause_menu ;;
+      6) endpoints_menu_set gpt4all "GPT4All" "$(gpt4all_api_base)"; pause_menu ;;
+      7) endpoints_menu_token gpt4all "GPT4All"; pause_menu ;;
+      8)
+        local which
+        which=$(wt_menu "Clear token" "Which token should be cleared?" 15 62 5 \
+          lu "Locally Uncensored" strata "Strata" gpt4all "GPT4All") || continue
+        cmd_endpoints token "$which" --clear; pause_menu ;;
+      9) menu_api_profiles ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+endpoints_menu_set() {
+  local which="$1" label="$2" current="$3" url
+  url=$(wt_input "$label endpoint" "Base URL (use 'default' to reset):" "$current") || return 0
+  [[ -n "$url" ]] || return 0
+  cmd_endpoints set "$which" "$url"
+}
+
+endpoints_menu_token() {
+  local which="$1" label="$2" token
+  token=$(wt_password "$label token" "New token (leave blank to keep current):") || return 0
+  [[ -n "$token" ]] || { info "Token unchanged"; return 0; }
+  cmd_endpoints token "$which" "$token"
+}
+
+menu_set_task() {
+  local current task
+  current=$(cfg_get default_task auto)
+  task=$(wt_menu "Default task" "Current: $current" 16 64 8 \
+    auto "Auto" general "General" code "Code" quick "Quick" reasoning "Reasoning" vision "Vision" \
+   ) || return 0
+  cmd_prefs set default_task "$task"
+}
+
+prefs_prompt_set() {
+  local key="$1" label="$2" current="$3" value
+  value=$(wt_input "Preferences" "$label:" "$current") || return 0
+  cmd_prefs set "$key" "$value"
+}
+
+menu_toggle_bool_pref() {
+  local key="$1" label="$2" hint="$3" current
+  current=$(cfg_get "$key" false)
+  if [[ "$current" == "true" ]]; then
+    if wt_yesno "$label" "$hint\n\nCurrently ON. Keep it enabled?"; then cmd_prefs set "$key" on; else cmd_prefs set "$key" off; fi
+  else
+    if wt_yesno "$label" "$hint\n\nCurrently OFF. Enable it?"; then cmd_prefs set "$key" on; else cmd_prefs set "$key" off; fi
+  fi
+}
+
+menu_preferences() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Preferences" \
+      "CLI-usable preferences shared with the GTK app.\nGUI-only appearance, avatar, voice and Spout2 settings are intentionally omitted here." \
+      25 88 16 \
+      "1" "Show preferences" \
+      "2" "Default task: $(cfg_get default_task auto)" \
+      "3" "Temperature: $(cfg_get temperature 0.7)" \
+      "4" "Max output tokens: $(cfg_get max_tokens 8192)" \
+      "5" "Disable reasoning: $(cfg_get disable_reasoning false)" \
+      "6" "System prompt…" \
+      "7" "Start at login: $(cmd_autostart status)" \
+      "8" "Tray helper: $(cmd_tray status)" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) cmd_prefs; pause_menu ;;
+      2) menu_set_task; pause_menu ;;
+      3) prefs_prompt_set temperature "Temperature (0–2)" "$(cfg_get temperature 0.7)"; pause_menu ;;
+      4) prefs_prompt_set max_tokens "Max output tokens" "$(cfg_get max_tokens 8192)"; pause_menu ;;
+      5) menu_toggle_bool_pref disable_reasoning "Disable reasoning" "Ask models to skip step-by-step thinking"; pause_menu ;;
+      6) prefs_prompt_set system_prompt "System prompt" "$(cfg_get system_prompt '')"; pause_menu ;;
+      7)
+        if [[ "$(cmd_autostart status)" == "on" ]]; then
+          wt_yesno "Start at login" "Autostart is ON. Disable it?" && cmd_autostart off
+        else
+          wt_yesno "Start at login" "Enable Rosark autostart (launches minimized to tray)?" && cmd_autostart on
+        fi
+        pause_menu ;;
+      8)
+        local tray_choice
+        tray_choice=$(wt_menu "Tray helper" "Current: $(cmd_tray status)" 14 62 4 \
+          start "Start tray" stop "Stop tray" status "Show tray status") || continue
+        cmd_tray "$tray_choice"; pause_menu ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_tuning() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Model tuning" \
+      "Mode: $(jq -r '(.tuning // {}).mode // "auto"' "$CONFIG_FILE" 2>/dev/null)\nView hardware recommendations, save manual overrides, or load a model with its tuning." \
+      22 86 12 \
+      "1" "Show hardware & recommended settings" \
+      "2" "Tuning mode (Auto / Manual)…" \
+      "3" "Use recommended settings for a model…" \
+      "4" "Set manual tuning for a model…" \
+      "5" "Apply tuning & load a model…" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) cmd_tuning show; pause_menu ;;
+      2)
+        local mode
+        mode=$(wt_menu "Tuning mode" "Choose how load settings are chosen" 14 64 4 \
+          auto "Auto" manual "Manual overrides") || continue
+        cmd_tuning mode "$mode"; pause_menu ;;
+      3)
+        local key
+        key=$(wt_input "Tuning recommendation" "LM Studio model key:" "") || continue
+        [[ -n "$key" ]] && { cmd_tuning recommend "$key"; pause_menu; } ;;
+      4)
+        local key ctx gpu par ttl args
+        key=$(wt_input "Manual tuning" "LM Studio model key:" "") || continue
+        [[ -n "$key" ]] || continue
+        ctx=$(wt_input "Manual tuning" "Context length (blank = keep):" "") || true
+        gpu=$(wt_input "Manual tuning" "GPU offload (max, off or 0.0–1.0; blank = keep):" "") || true
+        par=$(wt_input "Manual tuning" "Parallel requests (blank = keep):" "") || true
+        ttl=$(wt_input "Manual tuning" "Keep loaded seconds (blank = keep):" "") || true
+        args=(set "$key")
+        [[ -n "$ctx" ]] && args+=(--context "$ctx")
+        [[ -n "$gpu" ]] && args+=(--gpu "$gpu")
+        [[ -n "$par" ]] && args+=(--parallel "$par")
+        [[ -n "$ttl" ]] && args+=(--ttl "$ttl")
+        cmd_tuning "${args[@]}"; pause_menu ;;
+      5)
+        local key
+        key=$(wt_input "Apply tuning" "LM Studio model key to load/apply:" "") || continue
+        [[ -n "$key" ]] && { cmd_tuning apply "$key"; pause_menu; } ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_services() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Services & apps" \
+      "Core services: OpenCode · LM Studio · Hermes\nDesktop apps: Rosark · OpenCode · LM Studio · Hermes" \
+      25 86 15 \
+      "1" "Show status" \
+      "2" "Start services…" \
+      "3" "Stop services…" \
+      "4" "Restart services…" \
+      "5" "Open GUI apps…" \
+      "6" "Close GUI apps…" \
+      "7" "Bring everything UP" \
+      "8" "Shut everything DOWN" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1) print_status; pause_menu ;;
+      2)
+        local t
+        t=$(wt_menu "Start services" "Choose target" 16 62 5 \
+          all "All core services" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
+        cmd_start "$t"; pause_menu ;;
+      3)
+        local t
+        t=$(wt_menu "Stop services" "Choose target" 16 62 5 \
+          all "All core services" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
+        cmd_stop "$t"; pause_menu ;;
+      4)
+        local t
+        t=$(wt_menu "Restart services" "Choose target" 16 62 5 \
+          all "All core services" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
+        cmd_restart "$t"; pause_menu ;;
+      5)
+        local t
+        t=$(wt_menu "Open GUI apps" "Choose app" 17 66 6 \
+          all "All apps" aistack "Rosark" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
+        cmd_ui "$t"; pause_menu ;;
+      6)
+        local t
+        t=$(wt_menu "Close GUI apps" "Choose app" 17 66 6 \
+          all "All apps" aistack "Rosark" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
+        cmd_close "$t"; pause_menu ;;
+      7) cmd_up; pause_menu ;;
+      8) cmd_down; pause_menu ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_diagnostics() {
+  while true; do
+    local choice
+    choice=$(wt_menu "Logs & diagnostics" \
+      "Service logs, health checks and a non-secret diagnostic summary." \
+      20 78 8 \
+      "1" "Tail service log…" \
+      "2" "Doctor / health check" \
+      "3" "Diagnostics report" \
+      "0" "Back" \
+     ) || return 0
+    clear
+    case "$choice" in
+      1)
+        local component
+        component=$(wt_menu "Service logs" "Which log?" 16 64 5 \
+          opencode "OpenCode" lmstudio "LM Studio server" hermes "Hermes gateway") || continue
+        cmd_logs "$component"; pause_menu ;;
+      2) cmd_doctor; pause_menu ;;
+      3) cmd_diagnostics; pause_menu ;;
+      0|"") return 0 ;;
+    esac
+  done
+}
+
+menu_reset() {
+  if wt_yesno "Factory reset Rosark?" \
+    "This will permanently erase all settings, appearance profiles, front frame layers, saved sessions, chats, custom libraries and cached state.\n\nThis cannot be undone. Continue?" --defaultno; then
+    cmd_reset --yes
+  else
+    info "Factory reset cancelled"
+  fi
+  pause_menu
+}
+
+cmd_menu() {
+  have whiptail || { err "whiptail not installed; use subcommands instead (aistack --help)"; return 1; }
+  while true; do
+    local choice source active_profile
+    source=$(cfg_get model_source local)
+    active_profile=$("$(gtk_bin)" --api-cli list <<< '{}' 2>/dev/null | jq -r '.profiles[]? | select(.active == true) | .label' 2>/dev/null | head -1 || true)
+    choice=$(whiptail --title "Rosark v${VERSION}" \
+      --menu "Terminal companion mirroring the GTK sections — GUI-only appearance, VRM avatar, voice and Spout2 options are omitted.
+
+Model source: ${source}$([[ "$source" == "api" && -n "$active_profile" ]] && printf ' · %s' "$active_profile")
+Local backends: OpenCode · LM Studio · Hermes · Locally Uncensored · Strata · GPT4All" \
+      31 94 20 \
+      "1" "Status — backends and GUI apps" \
+      "2" "Models & backends" \
+      "3" "Chat" \
+      "4" "Sessions" \
+      "5" "MCP servers & tools" \
+      "6" "Endpoints & API profiles" \
+      "7" "Preferences" \
+      "8" "Model tuning" \
+      "9" "Services & apps" \
+      "10" "Logs & diagnostics" \
+      "11" "Factory reset" \
+      "0" "Quit" \
+      3>&1 1>&2 2>&3) || break
+    clear
+    case "$choice" in
+      1) print_status; pause_menu ;;
+      2) menu_models ;;
+      3) menu_chat ;;
+      4) menu_sessions ;;
+      5) menu_mcp ;;
+      6) menu_endpoints_api ;;
+      7) menu_preferences ;;
+      8) menu_tuning ;;
+      9) menu_services ;;
+      10) menu_diagnostics ;;
+      11) menu_reset ;;
+      0|"") break ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<EOF
+${B}aistack${R} v${VERSION} — terminal companion for Rosark
+
+Mirrors the usable sections of the GTK app:
+  Status · Models & backends · Chat · Sessions · MCP servers & tools
+  Endpoints & API profiles · Preferences · Model tuning · Services & apps
+  Logs & diagnostics · Factory reset
+GUI-only options (VRM avatar/voice, themes, backgrounds, frame layers,
+appearance profiles, Spout2, chatbox bubbles/fonts, GUI debug settings)
+are intentionally not exposed here.
+
+Usage:
+  aistack status [--json|--watch]   status of all supported backends
+  aistack up                        start core services + open GUI apps
+  aistack down                      close GUI apps + stop core services
+  aistack start|stop|restart [all|opencode|lmstudio|hermes]
+  aistack ui|close [all|aistack|opencode|lmstudio|hermes]
+
+Models & tuning:
+  aistack models [--json]           models, local endpoints, API profiles
+  aistack load <model-key> [flags]  load an LM Studio model
+  aistack unload                    unload all LM Studio models
+  aistack tuning [show] [--json]    hardware, recommendations, tuning mode
+  aistack tuning mode auto|manual
+  aistack tuning recommend <model-key>
+  aistack tuning set <model-key> [--context N] [--gpu max|off|0..1] [--parallel N] [--ttl N]
+  aistack tuning apply <model-key>  save recommendation/override and load model
+
+Chat & sessions:
+  aistack ask "<prompt>" [--task auto|general|code|quick|reasoning|vision]
+                         [--model NAME] [--backend lmstudio|hermes|lu|strata|gpt4all|api]
+                         [--session ID|new] [--title TITLE]
+                                    one-shot chat through configured model/backend
+  aistack chat [new|latest|<session-id>] [--title T]
+                         [--task T] [--model NAME] [--backend NAME]
+                                    interactive multi-turn CLI chat with saved session
+  aistack sessions [list [--source SRC|--all] [--json]]
+  aistack sessions show [--source SRC] <id|title> [--json]
+  aistack sessions new [title]
+  aistack sessions import <file.json> [fallback-title]
+  aistack sessions export [--source SRC] <id|title> [output.json]
+  aistack sessions fork [--source SRC] <id|title> [new-title]
+  aistack sessions merge [--source-a SRC] [--source-b SRC] <id-a> <id-b>
+  aistack sessions rename [--source SRC] <id|title> <new-title>
+  aistack sessions continue [--source SRC] <id|title> [--chat]
+
+MCP & endpoints/API:
+  aistack mcp [list [--json]]       configured MCP servers
+  aistack mcp tools [--json]        MCP tool definitions
+  aistack mcp add <label> <command-or-url> [args...]
+  aistack mcp enable|disable|toggle|remove <id|label>
+  aistack mcp detect [--json]       detect MCP server configs from other apps
+  aistack endpoints [show [--json]]
+  aistack endpoints set <lu|strata|gpt4all> <base-url|default>
+  aistack endpoints token <lu|strata|gpt4all> [value|--clear]
+  aistack api [list [--json]]       API profiles and active source
+  aistack api source local|api
+  aistack api add <label> <base-url> <model> [--key KEY] [--vision]
+  aistack api edit <id|label> [--label L] [--base URL] [--model M]
+                         [--key KEY|--clear-key] [--vision on|off]
+  aistack api use <id|label> | remove <id|label>
+  aistack api detect [--json]       list models from the active API
+
+Preferences, services, maintenance:
+  aistack prefs [show [--json]] | get <key> | set <key> <value>
+                                    default_task, temperature, max_tokens,
+                                    disable_reasoning, system_prompt
+  aistack logs <component> [-f]     opencode | lmstudio | hermes
+  aistack doctor                    health & dependency checks
+  aistack diagnostics [--json]      non-secret diagnostic summary
+  aistack autostart on|off|status   start minimized to tray at login
+  aistack tray start|stop|status    system-tray helper
+  aistack config get|set <k> <v>    raw shared config access (JSON values)
+  aistack reset [--yes]             factory reset settings/sessions/chats/caches
+  aistack menu                      sectioned interactive menu
+  aistack version                   show version
+
+Notes:
+  • start/stop/restart and logs apply to the service-capable core backends:
+    OpenCode, LM Studio and Hermes.
+  • Locally Uncensored, Strata, GPT4All and external API profiles are
+    managed via endpoints/api and used by status, models, ask/chat and doctor.
+  • aistack ask/chat do not expose tools, screenshots, webcam, voice, avatar
+    or GUI-only visual options.
+
+Environment overrides:
+  LM_PORT (1111)  HERMES_PORT (18434)  HERMES_PROFILE (default)
+  HERMES_KEY_FILE  LM_HOST  HERMES_HOST  GPT4ALL_API_BASE
+
+Examples:
+  aistack up
+  aistack start lmstudio && aistack load openai/gpt-oss-20b@mxfp4
+  aistack chat latest
+  aistack ask "Summarize the current workspace" --backend api
+  aistack status --watch
+  aistack menu
+EOF
+}
+
+main() {
+  local cmd="${1:-status}"; shift || true
+  case "$cmd" in
+    status|st) cmd_status "$@" ;;
+    up) cmd_up ;;
+    down) cmd_down ;;
+    start|service-start) cmd_start "${1:-all}" ;;
+    stop|service-stop) cmd_stop "${1:-all}" ;;
+    restart|service-restart) cmd_restart "${1:-all}" ;;
+    ui|open) cmd_ui "${1:-all}" ;;
+    close) cmd_close "${1:-all}" ;;
+    models|model) cmd_models "$@" ;;
+    load) cmd_load "$@" ;;
+    unload)
+      if lm_service_running; then lms unload --all; else info "LM Studio is not running"; fi ;;
+    logs|log) cmd_logs "$@" ;;
+    ask) cmd_ask "$@" ;;
+    chat) cmd_chat "$@" ;;
+    sessions|session) cmd_sessions "$@" ;;
+    mcp) cmd_mcp "$@" ;;
+    endpoints|endpoint) cmd_endpoints "$@" ;;
+    api|apis|profiles) cmd_api "$@" ;;
+    prefs|preferences) cmd_prefs "$@" ;;
+    tuning|tune) cmd_tuning "$@" ;;
+    doctor|check) cmd_doctor ;;
+    diagnostics|diag) cmd_diagnostics "$@" ;;
+    reset|factory-reset|factory) cmd_reset "$@" ;;
+    config) cmd_config "$@" ;;
+    autostart) cmd_autostart "${1:-status}" ;;
+    tray) cmd_tray "${1:-status}" ;;
+    menu) cmd_menu ;;
+    version|-v|--version) say "aistack $VERSION" ;;
+    help|-h|--help) usage ;;
+    *) err "unknown command: $cmd"; usage; return 2 ;;
+  esac
+}
+
+main "$@"
