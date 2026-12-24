@@ -306,6 +306,25 @@ function readJson(file, fallback) {
   }
 }
 
+// Polling timers read the shared config/bg state several times a second.
+// Cache the parsed JSON keyed by the file's inode, size and mtime so idle
+// polling costs a cheap stat instead of a full read and parse every time.
+const jsonFileCache = new Map();
+function readJsonCached(file, fallback) {
+  try {
+    const stat = fs.statSync(file);
+    const sig = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    const cached = jsonFileCache.get(file);
+    if (cached && cached.sig === sig) return cached.value;
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    jsonFileCache.set(file, { sig, value });
+    return value;
+  } catch {
+    jsonFileCache.delete(file);
+    return fallback;
+  }
+}
+
 function readKey(file) {
   try {
     return fs.readFileSync(file, "utf8").trim();
@@ -315,7 +334,7 @@ function readKey(file) {
 }
 
 function readSharedChat() {
-  const data = readJson(chatStoreFile, {});
+  const data = readJsonCached(chatStoreFile, {});
   const source = Array.isArray(data) ? data : data.messages || [];
   const messages = [];
   for (const item of source) {
@@ -356,6 +375,7 @@ function writeSharedChat(messages) {
     const tmp = `${chatStoreFile}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify({ messages }, null, 2));
     fs.renameSync(tmp, chatStoreFile);
+    jsonFileCache.delete(chatStoreFile);
   } catch {
     /* ignore */
   }
@@ -794,7 +814,7 @@ function normalizeVrmDefaultView(value) {
 }
 
 function readChatSettings() {
-  const cfg = readJson(configFile, {});
+  const cfg = readJsonCached(configFile, {});
   const number = (value, fallback) => {
     const parsed = Number(value);
     return Number.isFinite(parsed) ? parsed : fallback;
@@ -922,7 +942,7 @@ function readChatSettings() {
     lights: normalizeVrmLights(cfg),
     activeLight: activeVrmLightId(cfg),
     lightingAdaptive: cfg.vrm_lighting_adaptive !== false,
-    programMinimized: Boolean(readJson(bgFile, {}).minimized),
+    programMinimized: Boolean(readJsonCached(bgFile, {}).minimized),
     defaultView: normalizeVrmDefaultView(cfg.vrm_default_view),
     frontFrameLayers,
   };
@@ -1878,7 +1898,7 @@ function spout2StartWindow(xid) {
 function syncSpout2Config() {
   let cfg;
   try {
-    cfg = readJson(configFile, {});
+    cfg = readJsonCached(configFile, {});
   } catch {
     return;
   }
@@ -2706,7 +2726,7 @@ function createWindow() {
     if (!win || win.isDestroyed()) return;
     let color = "";
     try {
-      const state = JSON.parse(fs.readFileSync(bgFile, "utf8"));
+      const state = readJsonCached(bgFile, {});
       color = (mode === "window" ? state.bg : state.embed_bg || state.bg) || "";
     } catch {
       return;
@@ -2719,10 +2739,10 @@ function createWindow() {
       /* ignore unsupported color */
     }
     if (!win.webContents.isLoading()) sendToRenderer("avatar:bg", color);
-  }, 300);
+  }, 700);
 
   // Spout2-compatible video output follows config.json live.
-  spout2ConfigTimer = setInterval(syncSpout2Config, 500);
+  spout2ConfigTimer = setInterval(syncSpout2Config, 1000);
   setTimeout(syncSpout2Config, 400);
 
   // The settings file is shared with the GTK window, so thinking / bubble /
@@ -2735,19 +2755,14 @@ function createWindow() {
     if (key === lastSettings) return;
     lastSettings = key;
     sendToRenderer("avatar:settings", settings);
-  }, 250);
+  }, 600);
 
   // Hot-swap the avatar model without touching the window or its speech.
   // GTK writes avatar_path; the floating chat can also write it directly.
   // Library preview instances keep their pinned model instead.
   if (!preview) avatarModelTimer = setInterval(() => {
     if (!win || win.isDestroyed() || win.webContents.isLoading()) return;
-    let cfg;
-    try {
-      cfg = readJson(configFile, {});
-    } catch {
-      return;
-    }
+    const cfg = readJsonCached(configFile, {});
     const url = modelUrlFromPath(cfg.avatar_path);
     if (!url || url === lastModelUrl) return;
     lastModelUrl = url;
@@ -2757,7 +2772,7 @@ function createWindow() {
         sendToRenderer("avatar:request-selfie");
       }
     }, 1400);
-  }, 500);
+  }, 1000);
 
   // The program background image lives in Appearance now. Keep the in-chat
   // renderer in sync without restarting it; the floating window stays
@@ -2765,17 +2780,12 @@ function createWindow() {
   backgroundImageTimer = setInterval(() => {
     if (!win || win.isDestroyed() || win.webContents.isLoading()) return;
     if (mode !== "offscreen") return;
-    let cfg;
-    try {
-      cfg = readJson(configFile, {});
-    } catch {
-      return;
-    }
+    const cfg = readJsonCached(configFile, {});
     const url = backgroundImageUrl(cfg.app_background_image);
     if (url === lastBackgroundImage) return;
     lastBackgroundImage = url;
     sendToRenderer("avatar:background-image", url);
-  }, 700);
+  }, 1000);
 
   // Ambient/bias lighting: sample the in-chat background image, or the screen
   // behind the separate avatar window, so moving the avatar around a "TV-like"
@@ -2789,7 +2799,7 @@ function createWindow() {
     if (preview) return;
     ambientBusy = true;
     try {
-      const cfg = readJson(configFile, {});
+      const cfg = readJsonCached(configFile, {});
       const adaptive = cfg.vrm_lighting_adaptive !== false;
       let url = "";
       if (adaptive) {
@@ -2816,7 +2826,7 @@ function createWindow() {
       ambientBusy = false;
     }
   };
-  ambientLightingTimer = setInterval(syncAmbientLighting, 2200);
+  ambientLightingTimer = setInterval(syncAmbientLighting, 4000);
   setTimeout(syncAmbientLighting, 350);
 
   win.once("ready-to-show", () => {

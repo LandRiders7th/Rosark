@@ -4260,7 +4260,9 @@ const chatEmpty = document.getElementById("chatempty");
 document.addEventListener("visibilitychange", () => notifyChatboxVisibility());
 chatbar?.addEventListener("transitionend", () => notifyChatboxVisibility());
 notifyChatboxVisibility(true);
-let chatboxVisibilityTimer = setInterval(() => notifyChatboxVisibility(), 500);
+let chatboxVisibilityTimer = setInterval(() => {
+  if (!document.hidden) notifyChatboxVisibility();
+}, 1000);
 const chatHistory = [];
 const shownChatIds = new Set();
 let chatBusy = false;
@@ -5677,6 +5679,13 @@ async function refreshChatHistory() {
       queueAvatarDirections(newest.content, true, meta);
       speakText(newest.content, bubblesById.get(newest.id) || null, meta);
     }
+  }
+  // Keep the transcript bookkeeping bounded for long-running windows.
+  if (chatHistory.length > 24) {
+    chatHistory.splice(0, chatHistory.length - 24);
+  }
+  for (const seenId of Array.from(shownChatIds)) {
+    if (!sharedIds.has(seenId)) shownChatIds.delete(seenId);
   }
   chatInitialized = true;
   updateChatEmptyState();
