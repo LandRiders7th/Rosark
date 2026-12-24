@@ -15276,59 +15276,6 @@ class MainWindow(Adw.ApplicationWindow):
         )
         appearance.append(dark_row)
 
-        bg_row = Adw.ActionRow()
-        bg_row.set_title("Background image")
-        bg_row.set_subtitle(self._app_background_text())
-        bg_choose = Gtk.Button(label="Choose…")
-        bg_choose.add_css_class("flat")
-        bg_choose.connect("clicked", lambda *_: self._choose_app_background())
-        bg_clear = Gtk.Button(icon_name="edit-clear-symbolic")
-        bg_clear.add_css_class("flat")
-        bg_clear.set_tooltip_text("Remove the program background image")
-        bg_clear.connect("clicked", lambda *_: self._clear_app_background())
-        bg_row.add_suffix(bg_choose)
-        bg_row.add_suffix(bg_clear)
-        appearance.append(bg_row)
-        self.theme_bg_row = bg_row
-        fit_combo = Gtk.DropDown(
-            model=Gtk.StringList.new(["Fill", "Stretch", "Fit", "Tile"])
-        )
-        fit_combo.set_selected(
-            {"cover": 0, "stretch": 1, "contain": 2, "tile": 3}.get(
-                str(self.cfg.get("app_background_fit") or "cover"), 0
-            )
-        )
-        fit_combo.connect(
-            "notify::selected",
-            lambda row, _pspec: self._on_app_background_fit(row),
-        )
-        appearance.append(
-            make_row(
-                "Background fit",
-                "How the background image fills the window",
-                fit_combo,
-            )
-        )
-        duration_spin = Gtk.SpinButton.new_with_range(1, 3600, 1)
-        try:
-            dialog_bg_duration = int(
-                self.cfg.get("app_background_duration", 15) or 15
-            )
-        except (TypeError, ValueError):
-            dialog_bg_duration = 15
-        duration_spin.set_value(max(1, min(3600, dialog_bg_duration)))
-        duration_spin.connect(
-            "value-changed",
-            lambda spin: self._on_app_background_duration(spin),
-        )
-        appearance.append(
-            make_row(
-                "Background duration",
-                "Seconds each selected background image stays visible",
-                duration_spin,
-            )
-        )
-
         self.theme_swatch = AccentSwatch()
         self.theme_swatch.set_color(accent_hex(self.cfg.get("accent")))
 
@@ -15397,7 +15344,6 @@ class MainWindow(Adw.ApplicationWindow):
         toolbar.set_content(scroller)
         win.set_content(toolbar)
         self._bind_stacked_rows(win, stacked_row_boxes, breakpoint=380)
-        self._bind_action_row_responsive(win, [bg_row], breakpoint=380)
         win.present()
 
     def _build_ui(self):
@@ -15731,53 +15677,6 @@ class MainWindow(Adw.ApplicationWindow):
                 try:
                     if row.get_orientation() != orientation:
                         row.set_orientation(orientation)
-                except (AttributeError, TypeError):
-                    pass
-            return False
-
-        try:
-            win.connect("notify::width", lambda *_a: (apply(), False)[1])
-        except (AttributeError, TypeError):
-            pass
-        apply()
-        GLib.idle_add(apply)
-
-    def _bind_action_row_responsive(self, win, rows, breakpoint=380):
-        """Stack ActionRow suffix controls under the text on narrow windows."""
-        rows = [row for row in rows if row is not None]
-
-        def apply(*_args):
-            try:
-                width = int(win.get_width() or 0)
-            except (AttributeError, TypeError):
-                width = 0
-            if width <= 0:
-                try:
-                    width = int(win.get_default_size()[0] or 0)
-                except (AttributeError, TypeError):
-                    width = 0
-            if width <= 0:
-                try:
-                    width = int(self.get_width() or 0)
-                except (AttributeError, TypeError):
-                    width = 1080
-            stacked = 0 < width < breakpoint
-            for row in rows:
-                header, suffix = self._row_header_and_suffix(row)
-                if header is None:
-                    continue
-                try:
-                    header.set_orientation(
-                        Gtk.Orientation.VERTICAL
-                        if stacked
-                        else Gtk.Orientation.HORIZONTAL
-                    )
-                    if stacked:
-                        header.set_spacing(6)
-                    if suffix is not None:
-                        suffix.set_halign(Gtk.Align.END)
-                        suffix.set_hexpand(False)
-                    row.queue_resize()
                 except (AttributeError, TypeError):
                     pass
             return False
@@ -21800,11 +21699,9 @@ class MainWindow(Adw.ApplicationWindow):
         )
 
     def _refresh_app_background_rows(self):
-        text = self._app_background_text()
-        for name in ("app_background_row", "theme_bg_row"):
-            row = getattr(self, name, None)
-            if row is not None:
-                row.set_subtitle(text)
+        row = getattr(self, "app_background_row", None)
+        if row is not None:
+            row.set_subtitle(self._app_background_text())
 
     def _choose_app_background(self):
         dialog = Gtk.FileDialog()
