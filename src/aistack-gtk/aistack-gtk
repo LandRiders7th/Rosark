@@ -3782,8 +3782,9 @@ def spout2_capability(refresh=False):
     """Check whether the GStreamer PipeWire video output is installed.
 
     Spout2 is Windows-only, so on Linux the viewer publishes a PipeWire video
-    stream (the same class of node OBS's PipeWire Video Source captures). The
-    result is cached briefly because the settings page re-checks it on open.
+    stream (a Stream/Output/Video node that Spout2/PipeWire consumers such as
+    OBS's obs-pwvideo capture). The result is cached briefly because the
+    settings page re-checks it on open.
     """
     now = time.monotonic()
     if not refresh and _SPOUT2_CACHE["available"] is not None and now - _SPOUT2_CACHE["at"] < 30:
@@ -3815,17 +3816,16 @@ def spout2_capability(refresh=False):
         if found:
             available = True
             detail = (
-                "PipeWire video output is ready. In OBS add a "
-                "“PipeWire Video Source”, then pick the "
-                "“Rosark-Avatar” (or “Rosark-Preview”) "
-                "client from its device list."
+                "PipeWire video output is ready. Add a Spout2/PipeWire video "
+                "source (for example OBS's obs-pwvideo “PipeWire Video Source”) "
+                "and pick the “Rosark-Avatar” (or “Rosark-Preview”) client."
             )
         else:
             detail = (
                 "Spout2 output needs GStreamer's pipewiresink plugin "
                 "(gst-plugin-pipewire). Install it, then enable Spout2 again. "
-                "OBS's obs-pwvideo plugin picks the stream up as a "
-                "“PipeWire Video Source”."
+                "Spout2/PipeWire consumers such as OBS's obs-pwvideo plugin "
+                "then pick the stream up as a video source."
             )
     _SPOUT2_CACHE.update(
         {"at": now, "available": available, "detail": detail}
@@ -16764,7 +16764,7 @@ class MainWindow(Adw.ApplicationWindow):
         spout_ok, _spout_detail = spout2_capability()
         self.spout2_row.set_subtitle(
             "Share the VRM avatar viewer as a Spout2-compatible PipeWire "
-            "video output for OBS and other capture apps"
+            "video output for OBS and any other Spout2/PipeWire app"
             if spout_ok
             else "Share the VRM avatar viewer as a Spout2-compatible video "
             "output (requires GStreamer PipeWire support)"
@@ -16772,18 +16772,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.spout2_row.set_active(bool(self.cfg.get("spout2_enabled", False)))
         self.spout2_row.connect("notify::active", self._on_spout2_switch)
         avatar_group.add(self.spout2_row)
-
-        # Live status row: explains exactly what OBS needs so a missing video
-        # source can be diagnosed without leaving the settings page.
-        self.spout2_status_row = Adw.ActionRow()
-        self.spout2_status_row.set_title("OBS connection")
-        self.spout2_status_row.set_subtitle(self._spout2_status_text())
-        self.spout2_status_btn = Gtk.Button(label="Check")
-        self.spout2_status_btn.add_css_class("flat")
-        self.spout2_status_btn.set_tooltip_text("Re-check the Spout2/OBS output")
-        self.spout2_status_btn.connect("clicked", lambda *_: self._refresh_spout2_status())
-        self.spout2_status_row.add_suffix(self.spout2_status_btn)
-        avatar_group.add(self.spout2_status_row)
 
         self.vrm_expander = Adw.ExpanderRow()
         self.vrm_expander.set_title("VRM")
@@ -21549,35 +21537,6 @@ class MainWindow(Adw.ApplicationWindow):
         mode = ["off", "chat", "desktop"][row.get_selected()]
         self.set_avatar_mode(mode)
 
-    def _spout2_status_text(self):
-        """Human-readable Spout2/OBS state for the settings page."""
-        available, detail = spout2_capability()
-        if not available:
-            return detail
-        if not self.cfg.get("spout2_enabled"):
-            return (
-                "PipeWire output is available but switched off. Turn Spout2 on, "
-                "then add a “PipeWire Video Source” in OBS and pick the "
-                "“Rosark-Avatar” client."
-            )
-        if self._avatar_mode() == "off":
-            return (
-                "Spout2 is on and will start streaming once the avatar display "
-                "is switched on."
-            )
-        return (
-            "Spout2 is on and the avatar is displayed. The viewer publishes a "
-            "PipeWire stream named “Rosark-Avatar”: in OBS add a "
-            "“PipeWire Video Source” and select that client."
-        )
-
-    def _refresh_spout2_status(self):
-        """Re-probe the Spout2 pipeline and refresh the status row."""
-        spout2_capability(refresh=True)
-        row = getattr(self, "spout2_status_row", None)
-        if row is not None:
-            row.set_subtitle(self._spout2_status_text())
-
     def _on_spout2_switch(self, row, _pspec):
         if getattr(self, "_guard", False):
             return
@@ -21592,7 +21551,6 @@ class MainWindow(Adw.ApplicationWindow):
                     self._guard = False
                 self.cfg["spout2_enabled"] = False
                 save_config(self.cfg)
-                self._refresh_spout2_status()
                 self._alert(
                     "Spout2 output unavailable",
                     detail,
@@ -21602,7 +21560,6 @@ class MainWindow(Adw.ApplicationWindow):
                 return
         self.cfg["spout2_enabled"] = enabled
         save_config(self.cfg)
-        self._refresh_spout2_status()
         if enabled:
             if self._avatar_mode() == "off":
                 self._set_chat_status(
@@ -21637,8 +21594,6 @@ class MainWindow(Adw.ApplicationWindow):
             self.avatar_layer_row.set_visible(mode == "desktop")
         self._update_voice_controls()
         self._apply_avatar()
-        if hasattr(self, "spout2_status_row"):
-            self._refresh_spout2_status()
         return False
 
     def _on_avatar_layer(self, row, _pspec):

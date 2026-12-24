@@ -1626,8 +1626,12 @@ let frameConnected = false;
 let quitting = false;
 
 // Spout2-compatible video output. Native Spout2 is Windows-only; on Linux the
-// viewer publishes a PipeWire video stream with the same Stream/Output/Video
-// class that OBS's PipeWire Video Source captures.
+// viewer publishes a PipeWire video stream using the same Stream/Output/Video
+// media class that OBS's obs-pwvideo ("PipeWire Video Source") and other
+// Spout2/PipeWire consumers subscribe to. The stream-properties below set the
+// media.type/class/role triple that obs-pwvideo filters on, so the node is
+// advertised as a generic production video source rather than a physical
+// device.
 let spout2Process = null;
 let spout2Kind = "";
 let spout2Size = "";
@@ -1637,13 +1641,15 @@ let spout2LastError = "";
 let spout2AvailableCache = null;
 let spout2AvailableCheckedAt = 0;
 // Retry backoff for Spout2 starts: successive failures double the wait so a
-// transient OBS disconnect doesn't hammer the CPU.
+// transient consumer disconnect doesn't hammer the CPU.
 let spout2RetryBackoffMs = 0;
 const SPOUT2_RETRY_MAX_MS = 30000;
 const SPOUT2_STABLE_MS = 10000;
+const SPOUT2_STREAM_PROPS =
+  "stream-properties=props,media.type=Video,media.class=Stream/Output/Video,media.role=Production";
 
 // Probe whether GStreamer's pipewiresink exists AND can provide a named
-// stream that OBS's PipeWire Video Source can subscribe to. Returns an object
+// stream that a Spout2/PipeWire consumer can subscribe to. Returns an object
 // { available, detail } so the GTK host can show a useful status message.
 function spout2Probe(force = false) {
   const now = Date.now();
@@ -1668,7 +1674,7 @@ function spout2Probe(force = false) {
   if (available) {
     spout2LastError = "";
   } else {
-    spout2LastError = "pipewiresink element not found; install gst-plugin-pipewire (OBS obs-pwvideo will then see a \"Rosark-*\" PipeWire Video Source)";
+    spout2LastError = "pipewiresink element not found; install gst-plugin-pipewire (Spout2/PipeWire consumers will then see a \"Rosark-*\" video source)";
   }
   return { available, detail: spout2LastError };
 }
@@ -1740,14 +1746,14 @@ function spout2Spawn(args, stdio, kind, size) {
   return true;
 }
 
-// Return a human-readable diagnostic for the Spout2/OBS connection state so
+// Return a human-readable diagnostic for the Spout2/PipeWire output state so
 // the settings page can tell the user exactly what is missing.
 function spout2Diagnostic(force = false) {
   const probe = spout2Probe(force);
   if (!probe.available) return probe.detail || "Spout2/PipeWire output is not available.";
-  if (spout2Process) return `Streaming as "${spout2Client}" (${spout2Kind}). Add a PipeWire Video Source in OBS and select this client.`;
+  if (spout2Process) return `Streaming as "${spout2Client}" (${spout2Kind}). Pick this client in any Spout2/PipeWire video consumer.`;
   if (!spout2RetryReady()) return `PipeWire output is waiting to retry after a stream error: ${spout2LastError || "unknown error"}`;
-  return `pipewiresink is installed but no stream is active. Enable Spout2 in Settings → Avatar → Spout2 output, then add a PipeWire Video Source in OBS obs-pwvideo and select client "${spout2Client}".`;
+  return `pipewiresink is installed but no stream is active. Enable Spout2 in Settings → Avatar → Spout2 output, then select client "${spout2Client}" in your Spout2/PipeWire consumer.`;
 }
 
 function spout2Stop(force = false) {
@@ -1818,6 +1824,7 @@ function spout2StartFrames(width, height) {
     "pipewiresink",
     "mode=provide",
     `client-name=${spout2Client}`,
+    SPOUT2_STREAM_PROPS,
     "sync=false",
   ];
   return spout2Spawn(args, ["pipe", "ignore", "pipe"], "frames", size);
@@ -1855,6 +1862,7 @@ function spout2StartWindow(xid) {
     "pipewiresink",
     "mode=provide",
     `client-name=${spout2Client}`,
+    SPOUT2_STREAM_PROPS,
     "sync=false",
   ];
   return spout2Spawn(args, ["ignore", "ignore", "pipe"], "window", "");
@@ -6061,8 +6069,8 @@ ipcMain.on("avatar:pin", (_event, enabled) => {
 
 ipcMain.handle("avatar:mode", () => mode);
 
-// Expose the current Spout2/OBS state so the GTK settings page can explain
-// exactly what is missing when OBS does not pick up the video source.
+// Expose the current Spout2/PipeWire output state so the GTK settings page can
+// explain exactly what is missing when a consumer does not pick up the source.
 ipcMain.handle("avatar:spout2-status", () => {
   const probe = spout2Probe();
   return {
