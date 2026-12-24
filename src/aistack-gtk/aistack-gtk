@@ -2283,6 +2283,42 @@ def shutdown_socket(conn):
         pass
 
 
+def recv_exact_into(conn, buffer, size):
+    """Fill buffer[:size] from conn without intermediate frame copies."""
+    if size <= 0:
+        return True
+    view = memoryview(buffer)
+    offset = 0
+    while offset < size:
+        try:
+            got = conn.recv_into(view[offset:size], size - offset)
+        except OSError:
+            return False
+        if not got:
+            return False
+        offset += got
+    return True
+
+
+def discard_exact(conn, size):
+    """Consume size bytes from conn into a reusable scratch buffer."""
+    if size <= 0:
+        return True
+    scratch = bytearray(min(size, 262144))
+    view = memoryview(scratch)
+    remaining = size
+    while remaining > 0:
+        want = min(remaining, len(scratch))
+        try:
+            got = conn.recv_into(view[:want], want)
+        except OSError:
+            return False
+        if not got:
+            return False
+        remaining -= got
+    return True
+
+
 def lu_api_base(cfg=None):
     cfg = cfg or {}
     base = str(cfg.get("lu_api_base") or "http://127.0.0.1:8129/v1").strip()
@@ -13946,6 +13982,8 @@ class VrmPreviewStream:
     def _reader(self, server):
         conn = None
         writer = None
+        header = bytearray(5)
+        frame_header = bytearray(12)
         try:
             conn, _addr = server.accept()
             if self._closed:
@@ -13956,56 +13994,63 @@ class VrmPreviewStream:
                 self._conn = conn
                 self._writer = writer
             GLib.idle_add(self._first_frame)
-            buffer = b""
             while not self._closed:
-                try:
-                    chunk = conn.recv(262144)
-                except OSError:
+                if not recv_exact_into(conn, header, 5):
                     break
-                if not chunk:
+                kind = header[0]
+                length = struct.unpack(">I", header[1:5])[0]
+                if length > 64 * 1024 * 1024 or length < 0:
                     break
-                buffer += chunk
-                if len(buffer) > 64 * 1024 * 1024:
-                    break
-                while len(buffer) >= 5:
-                    kind = buffer[0]
-                    length = struct.unpack(">I", buffer[1:5])[0]
-                    if length > 64 * 1024 * 1024 or length < 0:
-                        buffer = b""
+                if kind == 1:
+                    if length < 12:
+                        if not discard_exact(conn, length):
+                            break
+                        continue
+                    if not recv_exact_into(conn, frame_header, 12):
                         break
-                    if len(buffer) < 5 + length:
+                    width, height, stride = struct.unpack(">III", frame_header)
+                    pixel_len = length - 12
+                    expected = stride * height
+                    if not (
+                        0 < width <= 8192
+                        and 0 < height <= 8192
+                        and stride >= width * 4
+                        and pixel_len >= expected
+                        and expected <= 64 * 1024 * 1024
+                    ):
+                        if not discard_exact(conn, pixel_len):
+                            break
+                        continue
+                    data = bytearray(expected)
+                    if not recv_exact_into(conn, data, expected):
                         break
-                    payload = buffer[5 : 5 + length]
-                    buffer = buffer[5 + length :]
-                    if kind == 1 and len(payload) >= 12:
-                        w, h, stride = struct.unpack(">III", payload[:12])
-                        data = payload[12:]
-                        if (
-                            0 < w <= 8192
-                            and 0 < h <= 8192
-                            and stride >= w * 4
-                            and len(data) >= stride * h
-                        ):
-                            with self._frame_lock:
-                                self._pending_frame = (
-                                    w,
-                                    h,
-                                    stride,
-                                    data,
-                                )
-                                if not self._frame_scheduled:
-                                    self._frame_scheduled = True
-                                    GLib.idle_add(self._drain_frame)
-                    elif kind == 3 and payload:
-                        try:
-                            message = json.loads(payload.decode("utf-8"))
-                        except (UnicodeDecodeError, ValueError):
-                            message = None
-                        if (
-                            isinstance(message, dict)
-                            and message.get("type") == "playback"
-                        ):
-                            GLib.idle_add(self._deliver_playback, message)
+                    if pixel_len > expected and not discard_exact(
+                        conn, pixel_len - expected
+                    ):
+                        break
+                    with self._frame_lock:
+                        self._pending_frame = (width, height, stride, data)
+                        if not self._frame_scheduled:
+                            self._frame_scheduled = True
+                            GLib.idle_add(self._drain_frame)
+                    continue
+                if length <= 0:
+                    continue
+                if kind == 3:
+                    payload = bytearray(length)
+                    if not recv_exact_into(conn, payload, length):
+                        break
+                    try:
+                        message = json.loads(payload.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        message = None
+                    if (
+                        isinstance(message, dict)
+                        and message.get("type") == "playback"
+                    ):
+                        GLib.idle_add(self._deliver_playback, message)
+                elif not discard_exact(conn, length):
+                    break
         except OSError:
             pass
         finally:
@@ -14040,11 +14085,18 @@ class VrmPreviewStream:
                 width, height, stride, pixels
             )
         try:
+            expected = stride * height
+            if len(pixels) < expected:
+                return False
+            frame_bytes = (
+                pixels if isinstance(pixels, bytes)
+                else bytes(pixels if len(pixels) == expected else pixels[:expected])
+            )
             texture = Gdk.MemoryTexture.new(
                 width,
                 height,
                 Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
-                GLib.Bytes.new(pixels),
+                GLib.Bytes.new(frame_bytes),
                 stride,
             )
             self.picture.set_paintable(texture)
@@ -14214,6 +14266,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.avatar_frame_queue_lock = threading.Lock()
         self._pending_avatar_frame = None
         self._avatar_frame_pending = False
+        self._avatar_frame_buffers = []
         self.avatar_control_writer = None
         self._avatar_stream_generation = 0
         self._avatar_last_rx = 0.0
@@ -14225,6 +14278,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._avatar_window_started_at = 0.0
         self._viewer_diagnostics = None
         self._viewer_chatbox_visible = False
+        self._avatar_stream_visible = None
         self.tts_proc = None
         self.tts_token = 0
         self._desktop_bubble_win = None
@@ -15123,6 +15177,7 @@ class MainWindow(Adw.ApplicationWindow):
             and getattr(self, "_desktop_bubble_win", None) is not None
         ):
             self._hide_desktop_bubble()
+        self._sync_avatar_stream_visibility()
         return True
 
     def _update_avatar_slot_bg(self):
@@ -24560,6 +24615,7 @@ class MainWindow(Adw.ApplicationWindow):
                 self._start_avatar_embed()
             else:
                 self._align_avatar()
+        self._sync_avatar_stream_visibility()
 
     def _open_avatar_stream_socket(self, owner=None):
         """Create the Unix socket used for avatar frames and timed triggers."""
@@ -24582,6 +24638,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.avatar_frame_path = sock_path
         self.avatar_frame_dir = sock_dir
         self.avatar_stream_owner = owner
+        self._avatar_stream_visible = None
         self._avatar_stream_generation += 1
         self._avatar_last_rx = time.monotonic()
         threading.Thread(
@@ -24763,6 +24820,8 @@ class MainWindow(Adw.ApplicationWindow):
     def _avatar_frame_reader(self, server, generation):
         conn = None
         writer = None
+        header = bytearray(5)
+        frame_header = bytearray(12)
         try:
             conn, _addr = server.accept()
             if generation != self._avatar_stream_generation:
@@ -24777,105 +24836,140 @@ class MainWindow(Adw.ApplicationWindow):
             self._viewer_front_move_mode = None
             GLib.idle_add(lambda: (self._resize_avatar_live(), False)[1])
             GLib.idle_add(self._sync_settings_overlay_chat_chrome)
-            buffer = b""
+            GLib.idle_add(
+                lambda: (self._sync_avatar_stream_visibility(True), False)[1]
+            )
             while True:
-                try:
-                    chunk = conn.recv(262144)
-                except OSError:
+                # Read the exact message framing instead of accumulating chunks
+                # with ``buffer += chunk``; the old path copied a 640x640 BGRA
+                # frame several times on every frame and pinned the GTK main
+                # thread at high CPU.
+                if not recv_exact_into(conn, header, 5):
                     break
-                if not chunk:
+                kind = header[0]
+                length = struct.unpack(">I", header[1:5])[0]
+                if length > 64 * 1024 * 1024 or length < 0:
                     break
                 self._avatar_last_rx = time.monotonic()
-                buffer += chunk
-                if len(buffer) > 64 * 1024 * 1024:
-                    # A corrupt length prefix must never grow without bound.
-                    break
-                while len(buffer) >= 5:
-                    kind = buffer[0]
-                    length = struct.unpack(">I", buffer[1:5])[0]
-                    if length > 64 * 1024 * 1024 or length < 0:
-                        buffer = b""
+                if kind == 1:
+                    if length < 12:
+                        if not discard_exact(conn, length):
+                            break
+                        continue
+                    if not recv_exact_into(conn, frame_header, 12):
                         break
-                    if len(buffer) < 5 + length:
+                    width, height, stride = struct.unpack(">III", frame_header)
+                    pixel_len = length - 12
+                    expected = stride * height
+                    if not (
+                        0 < width <= 8192
+                        and 0 < height <= 8192
+                        and stride >= width * 4
+                        and pixel_len >= expected
+                        and expected <= 64 * 1024 * 1024
+                    ):
+                        if not discard_exact(conn, pixel_len):
+                            break
+                        continue
+                    with self.avatar_frame_queue_lock:
+                        buffers = self._avatar_frame_buffers
+                        pixels = None
+                        for index in range(len(buffers) - 1, -1, -1):
+                            if len(buffers[index]) == expected:
+                                pixels = buffers.pop(index)
+                                break
+                    if pixels is None:
+                        pixels = bytearray(expected)
+                    if not recv_exact_into(conn, pixels, expected):
                         break
-                    payload = buffer[5 : 5 + length]
-                    buffer = buffer[5 + length :]
-                    if kind == 1 and len(payload) >= 12:
-                        width, height, stride = struct.unpack(">III", payload[:12])
-                        pixels = payload[12:]
+                    if pixel_len > expected and not discard_exact(
+                        conn, pixel_len - expected
+                    ):
+                        break
+                    self._avatar_last_rx = time.monotonic()
+                    with self.avatar_frame_queue_lock:
+                        previous = self._pending_avatar_frame
                         if (
-                            0 < width <= 8192
-                            and 0 < height <= 8192
-                            and stride >= width * 4
-                            and len(pixels) >= stride * height
+                            previous is not None
+                            and len(self._avatar_frame_buffers) < 4
                         ):
-                            with self.avatar_frame_queue_lock:
-                                self._pending_avatar_frame = (
-                                    width,
-                                    height,
-                                    stride,
-                                    pixels,
-                                )
-                                if not self._avatar_frame_pending:
-                                    self._avatar_frame_pending = True
-                                    GLib.idle_add(self._drain_avatar_frame)
-                    elif kind == 3 and payload:
-                        try:
-                            message = json.loads(payload.decode("utf-8"))
-                        except (UnicodeDecodeError, ValueError):
-                            message = None
-                        if isinstance(message, dict):
-                            if message.get("type") == "rewind":
-                                GLib.idle_add(
-                                    self._rewind_from_avatar,
-                                    str(message.get("text") or ""),
-                                )
-                            elif message.get("type") == "speech":
-                                GLib.idle_add(
-                                    self._set_avatar_speaking,
-                                    bool(message.get("speaking")),
-                                )
-                            elif message.get("type") == "avatar-trigger":
-                                GLib.idle_add(
-                                    self._on_avatar_trigger,
-                                    message,
-                                )
-                            elif message.get("type") == "avatar-switched":
-                                GLib.idle_add(
-                                    self._sync_avatar_from_viewer,
-                                    message,
-                                )
-                            elif message.get("type") == "lighting-updated":
-                                GLib.idle_add(
-                                    self._sync_lighting_from_viewer,
-                                    message,
-                                )
-                            elif message.get("type") == "apply-appearance":
-                                GLib.idle_add(
-                                    self._apply_appearance_profile_by_reference,
-                                    str(message.get("reference") or ""),
-                                    True,
-                                )
-                            elif message.get("type") == "front-layer-moved":
-                                GLib.idle_add(
-                                    self._sync_front_layer_from_viewer,
-                                    message,
-                                )
-                            elif message.get("type") == "current-view":
-                                GLib.idle_add(
-                                    self._on_camera_view_received,
-                                    message.get("view"),
-                                )
-                            elif message.get("type") == "diagnostics":
-                                GLib.idle_add(
-                                    self._store_viewer_diagnostics,
-                                    message.get("diagnostics") or {},
-                                )
-                            elif message.get("type") == "chatbox-visibility":
-                                GLib.idle_add(
-                                    self._set_viewer_chatbox_visible,
-                                    bool(message.get("chatboxVisible")),
-                                )
+                            old_pixels = previous[3]
+                            if isinstance(old_pixels, bytearray):
+                                self._avatar_frame_buffers.append(old_pixels)
+                        self._pending_avatar_frame = (
+                            width,
+                            height,
+                            stride,
+                            pixels,
+                        )
+                        if not self._avatar_frame_pending:
+                            self._avatar_frame_pending = True
+                            GLib.idle_add(self._drain_avatar_frame)
+                    continue
+                if length <= 0:
+                    continue
+                payload = bytearray(length)
+                if not recv_exact_into(conn, payload, length):
+                    break
+                self._avatar_last_rx = time.monotonic()
+                if kind != 3:
+                    continue
+                try:
+                    message = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    message = None
+                if isinstance(message, dict):
+                    if message.get("type") == "rewind":
+                        GLib.idle_add(
+                            self._rewind_from_avatar,
+                            str(message.get("text") or ""),
+                        )
+                    elif message.get("type") == "speech":
+                        GLib.idle_add(
+                            self._set_avatar_speaking,
+                            bool(message.get("speaking")),
+                        )
+                    elif message.get("type") == "avatar-trigger":
+                        GLib.idle_add(
+                            self._on_avatar_trigger,
+                            message,
+                        )
+                    elif message.get("type") == "avatar-switched":
+                        GLib.idle_add(
+                            self._sync_avatar_from_viewer,
+                            message,
+                        )
+                    elif message.get("type") == "lighting-updated":
+                        GLib.idle_add(
+                            self._sync_lighting_from_viewer,
+                            message,
+                        )
+                    elif message.get("type") == "apply-appearance":
+                        GLib.idle_add(
+                            self._apply_appearance_profile_by_reference,
+                            str(message.get("reference") or ""),
+                            True,
+                        )
+                    elif message.get("type") == "front-layer-moved":
+                        GLib.idle_add(
+                            self._sync_front_layer_from_viewer,
+                            message,
+                        )
+                    elif message.get("type") == "current-view":
+                        GLib.idle_add(
+                            self._on_camera_view_received,
+                            message.get("view"),
+                        )
+                    elif message.get("type") == "diagnostics":
+                        GLib.idle_add(
+                            self._store_viewer_diagnostics,
+                            message.get("diagnostics") or {},
+                        )
+                    elif message.get("type") == "chatbox-visibility":
+                        GLib.idle_add(
+                            self._set_viewer_chatbox_visible,
+                            bool(message.get("chatboxVisible")),
+                        )
         except OSError:
             pass
         finally:
@@ -24887,6 +24981,28 @@ class MainWindow(Adw.ApplicationWindow):
                 writer.close()
             shutdown_socket(conn)
 
+    def _avatar_stream_should_show(self):
+        try:
+            if self._avatar_mode() != "chat":
+                return False
+            if self.view_stack.get_visible_child_name() not in ("chat", "settings"):
+                return False
+            if not self.get_visible() or self._main_window_minimized():
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+
+    def _sync_avatar_stream_visibility(self, force=False):
+        if getattr(self, "avatar_stream_owner", None) != "embed":
+            return False
+        visible = self._avatar_stream_should_show()
+        if not force and visible == getattr(self, "_avatar_stream_visible", None):
+            return False
+        self._avatar_stream_visible = visible
+        self._send_avatar_control({"type": "stream-visible", "visible": visible})
+        return False
+
     def _drain_avatar_frame(self):
         """Deliver the latest parked frame; coalescing drops any older ones."""
         with self.avatar_frame_queue_lock:
@@ -24894,7 +25010,14 @@ class MainWindow(Adw.ApplicationWindow):
             self._pending_avatar_frame = None
             self._avatar_frame_pending = False
         if frame is not None:
-            self._show_avatar_frame(*frame)
+            try:
+                self._show_avatar_frame(*frame)
+            finally:
+                pixels = frame[3]
+                if isinstance(pixels, bytearray):
+                    with self.avatar_frame_queue_lock:
+                        if len(self._avatar_frame_buffers) < 4:
+                            self._avatar_frame_buffers.append(pixels)
         return False
 
     def _show_avatar_frame(self, width, height, stride, pixels):
@@ -24906,14 +25029,25 @@ class MainWindow(Adw.ApplicationWindow):
         if (
             self.view_stack.get_visible_child_name() not in ("chat", "settings")
             or not self.get_visible()
+            or self._main_window_minimized()
         ):
             return False
         try:
+            expected = stride * height
+            if len(pixels) < expected:
+                return False
+            # GLib.Bytes.new() marshals bytes directly, but walks a memoryview
+            # element-by-element (170ms for a 640x640 frame). Keep the one fast
+            # copy and never hand it a memoryview.
+            frame_bytes = (
+                pixels if isinstance(pixels, bytes)
+                else bytes(pixels if len(pixels) == expected else pixels[:expected])
+            )
             texture = Gdk.MemoryTexture.new(
                 width,
                 height,
                 Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
-                GLib.Bytes.new(pixels),
+                GLib.Bytes.new(frame_bytes),
                 stride,
             )
             live.set_paintable(texture)
@@ -24931,6 +25065,7 @@ class MainWindow(Adw.ApplicationWindow):
         if self.avatar_embed_proc.poll() is not None:
             self._handle_avatar_exit("embed", self.avatar_embed_proc)
             return False
+        self._sync_avatar_stream_visibility()
         if (
             self._avatar_mode() != "chat"
             or self.view_stack.get_visible_child_name() not in ("chat", "settings")
@@ -24950,10 +25085,12 @@ class MainWindow(Adw.ApplicationWindow):
         if owner is not None and getattr(self, "avatar_stream_owner", None) != owner:
             return
         self.avatar_stream_owner = None
+        self._avatar_stream_visible = None
         self._avatar_stream_generation += 1
         with self.avatar_frame_queue_lock:
             self._pending_avatar_frame = None
             self._avatar_frame_pending = False
+            self._avatar_frame_buffers = []
         with self.avatar_frame_lock:
             conn = self.avatar_frame_conn
             self.avatar_frame_conn = None

@@ -45,6 +45,16 @@ let idleFrameSkip = 0;
 const IDLE_FRAME_SKIP_MAX = 11; // render once every 12 frames (~5fps) when idle
 let lastRenderTime = 0;
 const IDLE_RENDER_INTERVAL_MS = 200; // max render interval when fully idle
+// Desktop windows and offscreen/in-chat renderers share the same active
+// cadence. The desktop window otherwise runs at display refresh (60fps+),
+// while the offscreen stream is already capped at 30fps by Electron, which
+// made the two avatars animate at different rates and burned GPU for frames
+// that Spout2/PipeWire and the chat stage never use.
+const ACTIVE_RENDER_INTERVAL_MS = 1000 / 30;
+// Allow a frame that arrives just before the next 30fps slot (timer/rAF
+// jitter); without this an offscreen 30Hz pulse can miss every other slot.
+const ACTIVE_RENDER_EARLY_MS = 4;
+let nextActiveRenderAt = 0;
 let lastIdleLookX = 0;
 let lastIdleLookY = 0;
 let lastCameraKey = "";
@@ -1023,6 +1033,7 @@ function resizeRenderer() {
   // Resizing clears the WebGL buffer; never let the idle throttle delay the
   // first redraw of the new size.
   lastRenderTime = 0;
+  nextActiveRenderAt = 0;
 }
 
 // Reallocating the WebGL drawing buffer on every window-resize event during a
@@ -2580,9 +2591,19 @@ function animateFrame() {
     const sinceLast = now - lastRenderTime;
     skipRender = idleFrameSkip !== 0 && sinceLast < IDLE_RENDER_INTERVAL_MS;
     if (!skipRender) lastRenderTime = now;
+    nextActiveRenderAt = 0;
   } else {
     idleFrameSkip = 0;
-    lastRenderTime = now;
+    if (!nextActiveRenderAt) nextActiveRenderAt = now;
+    if (now + ACTIVE_RENDER_EARLY_MS < nextActiveRenderAt) {
+      skipRender = true;
+    } else {
+      lastRenderTime = now;
+      nextActiveRenderAt += ACTIVE_RENDER_INTERVAL_MS;
+      if (nextActiveRenderAt <= now) {
+        nextActiveRenderAt = now + ACTIVE_RENDER_INTERVAL_MS;
+      }
+    }
   }
 
   updateLighting(dt);
@@ -2920,6 +2941,7 @@ function applyLoadedVrm(gltf) {
   cameraChangedAt = performance.now();
   lightingChangedAt = performance.now();
   lastRenderTime = 0;
+  nextActiveRenderAt = 0;
   modelRoot = gltf.userData.vrm ? gltf.userData.vrm.scene : gltf.scene;
   vrm = gltf.userData.vrm || null;
   if (vrm) vrmaMixer = new THREE.AnimationMixer(vrm.scene);

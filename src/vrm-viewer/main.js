@@ -1623,6 +1623,7 @@ function queueSaveState(bounds) {
 let frameSocket = null;
 let frameBuffer = Buffer.alloc(0);
 let frameConnected = false;
+let frameStreamVisible = true;
 let quitting = false;
 
 // Spout2-compatible video output. Native Spout2 is Windows-only; on Linux the
@@ -1803,13 +1804,21 @@ function spout2StartFrames(width, height) {
   if (!spout2Available()) return false;
   if (!spout2RetryReady()) return false;
   const expected = w * h * 4;
+  // fdsrc can return short reads from the pipe (Electron's frame writes are
+  // larger than the kernel pipe buffer), so a plain video/x-raw caps after
+  // fdsrc rejects the smaller buffers. rawvideoparse reassembles exact frames
+  // from the byte stream and also removes the redundant BGRA videoconvert.
   const args = [
     "-q",
     "fdsrc",
     "fd=0",
     `blocksize=${expected}`,
     "!",
-    `video/x-raw,format=BGRA,width=${w},height=${h},framerate=30/1`,
+    "rawvideoparse",
+    `width=${w}`,
+    `height=${h}`,
+    "format=bgra",
+    "framerate=30/1",
     "!",
     "queue",
     "leaky=downstream",
@@ -1817,9 +1826,7 @@ function spout2StartFrames(width, height) {
     "max-size-bytes=0",
     "max-size-time=0",
     "!",
-    "videoconvert",
-    "!",
-    "video/x-raw,format=BGRA",
+    `video/x-raw,format=BGRA,width=${w},height=${h},framerate=30/1`,
     "!",
     "pipewiresink",
     "mode=provide",
@@ -1917,11 +1924,51 @@ function sendSocketMessage(type, payload) {
     } else if (pending > 4 * 1024 * 1024) {
       return false;
     }
-    const header = Buffer.alloc(5);
+    const header = Buffer.allocUnsafe(5);
     header[0] = type;
     header.writeUInt32BE(data.length, 1);
-    frameSocket.write(header);
-    frameSocket.write(data);
+    // Write the tiny message header and payload in one vectored write instead
+    // of allocating a combined Buffer copy.
+    frameSocket.cork();
+    try {
+      frameSocket.write(header);
+      frameSocket.write(data);
+    } finally {
+      frameSocket.uncork();
+    }
+    return true;
+  } catch {
+    /* socket closed between checks */
+    return false;
+  }
+}
+
+function sendSocketFrame(width, height, stride, bitmap) {
+  if (!frameSocket || !frameSocket.writable || !frameStreamVisible) return false;
+  try {
+    const expected = stride * height;
+    if (!bitmap || bitmap.length < expected || expected <= 0) return false;
+    const dataLength = 12 + expected;
+    // Never let a stalled frame consumer make Node buffer frames without
+    // bound: dropping stale frames is far better than an OOM freeze.
+    const pending = Number(frameSocket.writableLength || 0);
+    const limit = Math.max(8 * 1024 * 1024, dataLength * 2);
+    if (pending > limit) return false;
+    const header = Buffer.allocUnsafe(17);
+    header[0] = 1;
+    header.writeUInt32BE(dataLength, 1);
+    header.writeUInt32BE(width, 5);
+    header.writeUInt32BE(height, 9);
+    header.writeUInt32BE(stride, 13);
+    const pixels =
+      bitmap.length === expected ? bitmap : bitmap.subarray(0, expected);
+    frameSocket.cork();
+    try {
+      frameSocket.write(header);
+      frameSocket.write(pixels);
+    } finally {
+      frameSocket.uncork();
+    }
     return true;
   } catch {
     /* socket closed between checks */
@@ -2122,6 +2169,11 @@ function handleControlMessage(raw) {
     } catch {
       /* ignore */
     }
+    return;
+  }
+
+  if (message.type === "stream-visible") {
+    frameStreamVisible = message.visible !== false;
     return;
   }
 
@@ -2402,7 +2454,11 @@ function createWindow() {
     win.webContents.on("paint", (_event, _dirty, image) => {
       const now = Date.now();
       if (now - lastFrameAt < MIN_FRAME_MS) return;
-      const needFrame = frameConnected && frameSocket && frameSocket.writable;
+      const needFrame =
+        frameStreamVisible &&
+        frameConnected &&
+        frameSocket &&
+        frameSocket.writable;
       if (!needFrame && !spout2Enabled) return;
       lastFrameAt = now;
       try {
@@ -2432,11 +2488,7 @@ function createWindow() {
         const stride = pixelWidth * 4;
         if (bitmap.length < stride * pixelHeight) return;
         if (needFrame) {
-          const header = Buffer.alloc(12);
-          header.writeUInt32BE(pixelWidth, 0);
-          header.writeUInt32BE(pixelHeight, 4);
-          header.writeUInt32BE(stride, 8);
-          sendSocketMessage(1, Buffer.concat([header, bitmap]));
+          sendSocketFrame(pixelWidth, pixelHeight, stride, bitmap);
         }
         if (spout2Enabled) {
           const sizeKey = `${pixelWidth}x${pixelHeight}`;
