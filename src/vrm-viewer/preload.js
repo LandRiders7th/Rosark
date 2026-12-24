@@ -56,6 +56,11 @@ contextBridge.exposeInMainWorld("avatarAPI", {
       callback(Boolean(active))
     );
   },
+  onSessionPreview: (callback) => {
+    ipcRenderer.on("avatar:session-preview", (_event, active) =>
+      callback(Boolean(active))
+    );
+  },
   onFrontMoveMode: (callback) => {
     ipcRenderer.on("avatar:front-move-mode", (_event, enabled) =>
       callback(Boolean(enabled))

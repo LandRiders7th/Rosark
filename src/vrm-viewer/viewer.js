@@ -411,6 +411,9 @@ window.avatarAPI?.onSettings?.((settings) => {
 window.avatarAPI?.onSettingsTab?.((active) => {
   document.body.classList.toggle("settings-tab-open", Boolean(active));
 });
+window.avatarAPI?.onSessionPreview?.((active) => {
+  document.body.classList.toggle("session-previewing", Boolean(active));
+});
 
 function showError(message) {
   loading.hidden = true;

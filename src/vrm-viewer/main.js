@@ -2197,6 +2197,17 @@ function handleControlMessage(raw) {
     return;
   }
 
+  if (message.type === "session-preview") {
+    // The GTK session browser previews a stored session in the in-chat
+    // transcript; hide the renderer's own chat overlay while it is active.
+    try {
+      sendToRenderer("avatar:session-preview", Boolean(message.active));
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+
   if (message.type === "request-diagnostics") {
     try {
       sendToRenderer("avatar:request-diagnostics");

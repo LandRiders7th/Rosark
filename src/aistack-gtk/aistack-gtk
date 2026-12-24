@@ -1215,6 +1215,10 @@ DEFAULT_CONFIG = {
     "avatar_system_prompt": "",
     "avatar_characteristics": "",
     "session_pickup": True,
+    # User folders in the Sessions tab: custom folder names and per-session
+    # assignments (``"source:id" -> folder``).
+    "session_folders": [],
+    "session_folder_map": {},
     "avatar_library": None,
     "avatar_allow_nsfw": False,
     "chat_vision": True,
@@ -2112,6 +2116,18 @@ window.compact .sessions-toolbar button {
 }
 .session-menu-item.destructive-action label {
     color: @error_color;
+}
+.session-folder-header {
+    border-radius: 8px;
+}
+.session-folder-header.folder-drop-hover {
+    background-color: alpha(@accent_color, 0.24);
+    box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.55);
+}
+.session-folder-remove {
+    min-height: 20px;
+    min-width: 20px;
+    padding: 1px;
 }
 window.compact .session-menu-item {
     padding: 5px 8px;
@@ -11447,14 +11463,51 @@ def session_snapshot():
     return snapshot
 
 
+def session_custom_folders(cfg):
+    """Return clean user-created Sessions-tab folder names."""
+    names = []
+    raw = (cfg or {}).get("session_folders")
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            name = str(item or "").strip()
+            if name and name not in names:
+                names.append(name[:80])
+    return names
+
+
+def session_folder_map(cfg):
+    """Return clean ``"source:id" -> folder`` assignments."""
+    mapping = {}
+    raw = (cfg or {}).get("session_folder_map")
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            ident = str(key or "").strip()
+            folder = str(value or "").strip()
+            if ident and folder:
+                mapping[ident] = folder[:80]
+    return mapping
+
+
+def session_row_key(chat):
+    if not isinstance(chat, dict):
+        return ""
+    return f"{chat.get('source') or ''}:{chat.get('id') or ''}"
+
+
 class SessionSource(Gtk.Box):
-    def __init__(self, title, collector, transcript, on_continue=None):
+    def __init__(
+        self, title, collector, transcript, on_continue=None,
+        on_preview=None, cfg=None,
+    ):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._collector = collector
         self._transcript = transcript
         self._on_continue = on_continue
+        self._on_preview = on_preview
+        self._cfg = cfg if isinstance(cfg, dict) else load_config()
         self._chat_rows = {}
         self._groups = {}
+        self._custom_folders = set()
         self._current = None
         # One shared context menu for every row instead of one popover per
         # row, so a long session list stays light. The row it acts on is
@@ -11464,16 +11517,6 @@ class SessionSource(Gtk.Box):
 
         bar = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=8, margin_end=8)
         bar.add_css_class("session-source-bar")
-        label = Gtk.Label(label=title, xalign=0)
-        label.add_css_class("heading")
-        label.set_hexpand(True)
-        # Let the title ellipsize so the toolbar still fits narrow phone widths.
-        label.set_ellipsize(Pango.EllipsizeMode.END)
-        # Phone-sized windows start with the icon-only toolbar; the heading and
-        # action labels return as soon as the source gets enough width.
-        label.set_visible(False)
-        self._title_label = label
-        bar.append(label)
 
         def action_button(icon_name, text, tooltip, css_class=None):
             button = Gtk.Button.new_from_icon_name(icon_name)
@@ -11482,6 +11525,8 @@ class SessionSource(Gtk.Box):
             button.set_tooltip_text(tooltip)
             return button
 
+        # Load the selected session into Chat first on the left; the other
+        # session actions follow it.
         self.continue_btn = action_button(
             "go-next-symbolic",
             "Continue",
@@ -11505,6 +11550,16 @@ class SessionSource(Gtk.Box):
         refresh.add_css_class("flat")
         refresh.connect("clicked", lambda *_: self.refresh())
         bar.append(refresh)
+        label = Gtk.Label(label=title, xalign=0)
+        label.add_css_class("heading")
+        label.set_hexpand(True)
+        # Let the title ellipsize so the toolbar still fits narrow phone widths.
+        label.set_ellipsize(Pango.EllipsizeMode.END)
+        # Phone-sized windows start with the icon-only toolbar; the heading and
+        # action labels return as soon as the source gets enough width.
+        label.set_visible(False)
+        self._title_label = label
+        bar.append(label)
         self.append(bar)
 
         paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
@@ -11646,90 +11701,33 @@ class SessionSource(Gtk.Box):
             self.buffer.get_tag_table().add(tag)
 
     def refresh(self):
-        self._groups = self._collector()
+        auto_groups = self._collector()
+        custom = session_custom_folders(self._cfg)
+        self._custom_folders = set(custom)
+        mapping = session_folder_map(self._cfg)
+        groups = {folder: [] for folder in custom}
+        for folder, chats in auto_groups.items():
+            for chat in chats:
+                key = session_row_key(chat)
+                dest = mapping.get(key) or folder
+                groups.setdefault(dest, []).append(chat)
+        for folder in list(groups):
+            if not groups[folder] and folder not in self._custom_folders:
+                del groups[folder]
+        self._groups = groups
         self._chat_rows = {}
         self._context_row = None
         while self.listbox.get_first_child() is not None:
             self.listbox.remove(self.listbox.get_first_child())
         for folder in sorted(self._groups, key=lambda value: value.lower()):
-            header = Gtk.ListBoxRow()
-            header.set_selectable(False)
-            header.set_activatable(False)
-            label = Gtk.Label(label=folder, xalign=0)
-            label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
-            label.add_css_class("dim")
-            label.set_margin_top(8)
-            label.set_margin_bottom(2)
-            label.set_margin_start(8)
-            label.set_margin_end(8)
-            header.set_child(label)
-            self.listbox.append(header)
+            self._append_folder_header(folder)
             chats = sorted(
-                self._groups[folder], key=lambda item: item.get("updated") or 0, reverse=True
+                self._groups[folder],
+                key=lambda item: item.get("updated") or 0,
+                reverse=True,
             )
             for chat in chats:
-                row = Gtk.ListBoxRow()
-                # Single-row session entry like opencode's project sessions:
-                # title on the left, last-updated time on the right, delete
-                # icon button on the far right. Right-click opens a context
-                # menu with Continue/Rename/Delete.
-                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                box.set_margin_top(6)
-                box.set_margin_bottom(6)
-                box.set_margin_start(10)
-                box.set_margin_end(8)
-                title = Gtk.Label(label=chat["title"], xalign=0)
-                title.set_ellipsize(Pango.EllipsizeMode.END)
-                title.set_hexpand(True)
-                box.append(title)
-                when = chat.get("updated") or 0
-                if when:
-                    try:
-                        stamp = datetime.fromtimestamp(when / 1000).strftime("%Y-%m-%d %H:%M")
-                    except (OverflowError, OSError, ValueError):
-                        stamp = ""
-                else:
-                    stamp = ""
-                if stamp:
-                    meta = Gtk.Label(label=stamp, xalign=1)
-                    meta.add_css_class("dim")
-                    box.append(meta)
-
-                delete_btn = Gtk.Button.new_from_icon_name("edit-delete-symbolic")
-                delete_btn.add_css_class("flat")
-                delete_btn.set_tooltip_text("Delete this session")
-                delete_btn.set_valign(Gtk.Align.CENTER)
-                delete_btn.set_hexpand(False)
-                delete_btn.connect("clicked", lambda _b, c=chat: self._delete_session(c))
-                box.append(delete_btn)
-
-                # Right-click opens the shared context menu (continue /
-                # rename / delete) at the pointer. The shared popover is
-                # parented to the source box, so translate the row-local
-                # click coordinates into its coordinate space.
-                def on_row_right_click(_controller, _n_press, x, y, _row=row):
-                    self._context_row = _row
-                    px, py = int(x), int(y)
-                    try:
-                        ok, point = _row.compute_point(
-                            self, Graphene.Point().init(float(x), float(y))
-                        )
-                        if ok:
-                            px, py = int(point.x), int(point.y)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    self._context_menu.set_pointing_to(
-                        Gdk.Rectangle(x=px, y=py, width=1, height=1)
-                    )
-                    self._context_menu.popup()
-                    return True
-
-                click_controller = Gtk.GestureClick()
-                click_controller.set_button(3)
-                click_controller.connect("pressed", on_row_right_click)
-                row.add_controller(click_controller)
-
-                row.set_child(box)
+                row = self._make_chat_row(chat)
                 self._chat_rows[row] = chat
                 self.listbox.append(row)
         if not self._chat_rows:
@@ -11739,6 +11737,175 @@ class SessionSource(Gtk.Box):
         self.continue_btn.set_sensitive(False)
         if hasattr(self, "rename_btn"):
             self.rename_btn.set_sensitive(False)
+        if self._on_preview:
+            self._on_preview(None, [])
+
+    def _append_folder_header(self, folder):
+        header = Gtk.ListBoxRow()
+        header.set_selectable(False)
+        header.set_activatable(False)
+        header.add_css_class("session-folder-header")
+        box = Gtk.Box(spacing=4)
+        box.set_margin_top(6)
+        box.set_margin_bottom(2)
+        box.set_margin_start(8)
+        box.set_margin_end(6)
+        label = Gtk.Label(label=folder, xalign=0)
+        label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        label.add_css_class("dim")
+        label.set_hexpand(True)
+        box.append(label)
+        if folder in self._custom_folders:
+            remove_btn = Gtk.Button.new_from_icon_name("edit-delete-symbolic")
+            remove_btn.add_css_class("flat")
+            remove_btn.add_css_class("session-folder-remove")
+            remove_btn.set_tooltip_text(
+                "Remove folder (its sessions return to their original groups)"
+            )
+            remove_btn.connect(
+                "clicked", lambda _b, f=folder: self._remove_folder(f)
+            )
+            box.append(remove_btn)
+        header.set_child(box)
+        self._add_folder_drop_target(header, folder)
+        self.listbox.append(header)
+
+    def _make_chat_row(self, chat):
+        row = Gtk.ListBoxRow()
+        # Single-row session entry like opencode's project sessions:
+        # title on the left, last-updated time on the right, delete
+        # icon button on the far right. Right-click opens a context menu
+        # with Continue/Rename/Delete. Drag it onto a folder header to
+        # organize sessions into folders.
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(10)
+        box.set_margin_end(8)
+        title = Gtk.Label(label=chat["title"], xalign=0)
+        title.set_ellipsize(Pango.EllipsizeMode.END)
+        title.set_hexpand(True)
+        box.append(title)
+        when = chat.get("updated") or 0
+        if when:
+            try:
+                stamp = datetime.fromtimestamp(when / 1000).strftime("%Y-%m-%d %H:%M")
+            except (OverflowError, OSError, ValueError):
+                stamp = ""
+        else:
+            stamp = ""
+        if stamp:
+            meta = Gtk.Label(label=stamp, xalign=1)
+            meta.add_css_class("dim")
+            box.append(meta)
+
+        delete_btn = Gtk.Button.new_from_icon_name("edit-delete-symbolic")
+        delete_btn.add_css_class("flat")
+        delete_btn.set_tooltip_text("Delete this session")
+        delete_btn.set_valign(Gtk.Align.CENTER)
+        delete_btn.set_hexpand(False)
+        delete_btn.connect("clicked", lambda _b, c=chat: self._delete_session(c))
+        box.append(delete_btn)
+
+        # Right-click opens the shared context menu (continue /
+        # rename / delete) at the pointer. The shared popover is
+        # parented to the source box, so translate the row-local
+        # click coordinates into its coordinate space.
+        def on_row_right_click(_controller, _n_press, x, y, _row=row):
+            self._context_row = _row
+            px, py = int(x), int(y)
+            try:
+                ok, point = _row.compute_point(
+                    self, Graphene.Point().init(float(x), float(y))
+                )
+                if ok:
+                    px, py = int(point.x), int(point.y)
+            except Exception:  # noqa: BLE001
+                pass
+            self._context_menu.set_pointing_to(
+                Gdk.Rectangle(x=px, y=py, width=1, height=1)
+            )
+            self._context_menu.popup()
+            return True
+
+        click_controller = Gtk.GestureClick()
+        click_controller.set_button(3)
+        click_controller.connect("pressed", on_row_right_click)
+        row.add_controller(click_controller)
+
+        payload = session_row_key(chat)
+
+        def on_drag_prepare(_source, _x, _y, data=payload):
+            self._drag_value = GObject.Value(GObject.TYPE_STRING, data)
+            return Gdk.ContentProvider.new_for_value(self._drag_value)
+
+        drag_source = Gtk.DragSource()
+        drag_source.set_actions(Gdk.DragAction.MOVE)
+        drag_source.connect("prepare", on_drag_prepare)
+        row.add_controller(drag_source)
+
+        row.set_child(box)
+        return row
+
+    def _add_folder_drop_target(self, widget, folder):
+        drop = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.MOVE)
+
+        def on_enter(_target, _x, _y):
+            widget.add_css_class("folder-drop-hover")
+            return Gdk.DragAction.MOVE
+
+        def on_leave(_target):
+            widget.remove_css_class("folder-drop-hover")
+
+        def on_drop(_target, value, _x, _y):
+            widget.remove_css_class("folder-drop-hover")
+            if hasattr(value, "get_string"):
+                key = value.get_string()
+            else:
+                key = str(value or "")
+            return self._move_session_to_folder(key, folder)
+
+        drop.connect("enter", on_enter)
+        drop.connect("leave", on_leave)
+        drop.connect("drop", on_drop)
+        widget.add_controller(drop)
+
+    def _move_session_to_folder(self, key, folder):
+        key = str(key or "").strip()
+        folder = str(folder or "").strip()
+        if not key or ":" not in key or not folder:
+            return False
+        mapping = session_folder_map(self._cfg)
+        if mapping.get(key) == folder:
+            # Still drop custom assignments targeted at another folder.
+            return True
+        mapping[key] = folder
+        self._cfg["session_folder_map"] = mapping
+        save_config(self._cfg)
+        self.refresh()
+        for row, chat in self._chat_rows.items():
+            if session_row_key(chat) == key:
+                self.listbox.select_row(row)
+                break
+        return True
+
+    def _remove_folder(self, folder):
+        folder = str(folder or "").strip()
+        if not folder:
+            return
+        folders = [
+            name for name in session_custom_folders(self._cfg)
+            if name != folder
+        ]
+        mapping = session_folder_map(self._cfg)
+        mapping = {
+            key: value for key, value in mapping.items()
+            if value != folder
+        }
+        self._cfg["session_folders"] = folders
+        self._cfg["session_folder_map"] = mapping
+        save_config(self._cfg)
+        self.refresh()
 
     def _continue(self, _button):
         if self._current and self._on_continue:
@@ -11875,6 +12042,8 @@ class SessionSource(Gtk.Box):
             if total >= 400_000:
                 break
         self.view.scroll_to_iter(self.buffer.get_start_iter(), 0.0, False, 0.0, 0.0)
+        if self._on_preview:
+            self._on_preview(chat, messages)
 
 
 def ellipsizing_dropdown_factory(max_chars):
@@ -12421,9 +12590,11 @@ class SettingsSelectRow(Adw.ActionRow):
 
 
 class SessionsPage(Gtk.Box):
-    def __init__(self, on_continue=None):
+    def __init__(self, on_continue=None, cfg=None, on_preview=None):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self._on_continue = on_continue
+        self._on_preview = on_preview
+        self._cfg = cfg if isinstance(cfg, dict) else load_config()
         self._source_names = [
             "aistack",
             "opencode",
@@ -12451,13 +12622,6 @@ class SessionsPage(Gtk.Box):
         toolbar.set_margin_bottom(6)
         toolbar.set_margin_start(4)
         toolbar.set_margin_end(4)
-        self.source_dd = Gtk.DropDown.new_from_strings(source_labels)
-        self.source_dd.set_factory(ellipsizing_dropdown_factory(12))
-        self.source_dd.set_list_factory(ellipsizing_dropdown_factory(30))
-        self.source_dd.set_hexpand(True)
-        self.source_dd.set_tooltip_text("Choose which app's sessions to browse")
-        self.source_dd.connect("notify::selected", self._on_source_selected)
-        toolbar.append(self.source_dd)
 
         def action_button(icon_name, tooltip, callback):
             button = Gtk.Button.new_from_icon_name(icon_name)
@@ -12466,10 +12630,24 @@ class SessionsPage(Gtk.Box):
             button.connect("clicked", lambda _b: callback())
             return button
 
+        # Load/import sessions sits on the left, before the source picker.
+        toolbar.append(action_button(
+            "document-import-symbolic", "Load sessions from a JSON file",
+            self._import_sessions))
+        self.source_dd = Gtk.DropDown.new_from_strings(source_labels)
+        self.source_dd.set_factory(ellipsizing_dropdown_factory(12))
+        self.source_dd.set_list_factory(ellipsizing_dropdown_factory(30))
+        self.source_dd.set_hexpand(True)
+        self.source_dd.set_tooltip_text("Choose which app's sessions to browse")
+        self.source_dd.connect("notify::selected", self._on_source_selected)
+        toolbar.append(self.source_dd)
+
         toolbar.append(action_button(
             "list-add-symbolic", "New session", self._new_session))
         toolbar.append(action_button(
-            "document-import-symbolic", "Import sessions", self._import_sessions))
+            "folder-new-symbolic", "Add folder…", self._add_folder))
+        toolbar.append(action_button(
+            "folder-symbolic", "Remove folder…", self._remove_folder_dialog))
         toolbar.append(action_button(
             "document-export-symbolic", "Export session", self._export_session))
         toolbar.append(action_button(
@@ -12481,25 +12659,32 @@ class SessionsPage(Gtk.Box):
 
         self.sources = {
             "aistack": SessionSource(
-                "Rosark", collect_aistack_sessions, aistack_session_transcript, on_continue
+                "Rosark", collect_aistack_sessions, aistack_session_transcript,
+                on_continue, on_preview=on_preview, cfg=self._cfg
             ),
             "opencode": SessionSource(
-                "OpenCode", collect_opencode, opencode_transcript, on_continue
+                "OpenCode", collect_opencode, opencode_transcript,
+                on_continue, on_preview=on_preview, cfg=self._cfg
             ),
             "lmstudio": SessionSource(
-                "LM Studio", collect_lmstudio, lmstudio_transcript, on_continue
+                "LM Studio", collect_lmstudio, lmstudio_transcript,
+                on_continue, on_preview=on_preview, cfg=self._cfg
             ),
             "lu": SessionSource(
-                "Locally Uncensored", collect_lu, lu_transcript, on_continue
+                "Locally Uncensored", collect_lu, lu_transcript,
+                on_continue, on_preview=on_preview, cfg=self._cfg
             ),
             "hermes": SessionSource(
-                "Hermes", collect_hermes, hermes_transcript, on_continue
+                "Hermes", collect_hermes, hermes_transcript,
+                on_continue, on_preview=on_preview, cfg=self._cfg
             ),
             "strata": SessionSource(
-                "Strata", collect_strata, strata_transcript, on_continue
+                "Strata", collect_strata, strata_transcript,
+                on_continue, on_preview=on_preview, cfg=self._cfg
             ),
             "gpt4all": SessionSource(
-                "GPT4All", collect_gpt4all, gpt4all_transcript, on_continue
+                "GPT4All", collect_gpt4all, gpt4all_transcript,
+                on_continue, on_preview=on_preview, cfg=self._cfg
             ),
         }
         stack = Gtk.Stack()
@@ -12516,7 +12701,15 @@ class SessionsPage(Gtk.Box):
         for source in self.sources.values():
             source._update_responsive_layout()
 
+    def set_cfg(self, cfg):
+        """Follow a config dict replaced by the main window."""
+        self._cfg = cfg
+        for source in self.sources.values():
+            source._cfg = cfg
+
     def _on_source_selected(self, row, _pspec):
+        if self._on_preview:
+            self._on_preview(None, [])
         index = int(row.get_selected())
         if 0 <= index < len(self._source_names):
             name = self._source_names[index]
@@ -12524,9 +12717,119 @@ class SessionsPage(Gtk.Box):
             self.sources[name].refresh()
 
     def refresh(self):
+        if self._on_preview:
+            self._on_preview(None, [])
         child = self.stack.get_visible_child()
         if isinstance(child, SessionSource):
             child.refresh()
+
+    def _refresh_all_sources(self):
+        if self._on_preview:
+            self._on_preview(None, [])
+        for source in self.sources.values():
+            source.refresh()
+
+    def _add_folder(self):
+        entry = Gtk.Entry()
+        entry.set_placeholder_text("Folder name")
+        entry.set_activates_default(True)
+
+        def on_response(_dialog, response):
+            if response != "add":
+                return
+            name = str(entry.get_text() or "").strip()[:80]
+            if not name:
+                self._notice(
+                    "Folder name required", "Enter a name for the new folder."
+                )
+                return
+            existing = session_custom_folders(self._cfg)
+            if name in existing:
+                self._notice(
+                    "Folder already exists",
+                    f"A folder named “{name}” already exists.",
+                )
+                return
+            existing.append(name)
+            self._cfg["session_folders"] = existing
+            save_config(self._cfg)
+            self._refresh_all_sources()
+
+        present_responsive_dialog(
+            self.get_root(),
+            "Add folder",
+            "Create a folder in Sessions, then drag sessions onto its "
+            "folder header to organize them.",
+            extra_child=entry,
+            responses=[("cancel", "Cancel", None), ("add", "Add folder", "suggested")],
+            default_response="add",
+            close_response="cancel",
+            on_response=on_response,
+            desired_width=360,
+            desired_height=200,
+        )
+
+    def _remove_folder_dialog(self):
+        folders = session_custom_folders(self._cfg)
+        if not folders:
+            self._notice(
+                "No custom folders",
+                "Use “Add folder…” to create folders for organizing sessions.",
+            )
+            return
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        hint = Gtk.Label(label="Choose a folder to remove:", xalign=0)
+        hint.set_wrap(True)
+        box.append(hint)
+        dropdown = Gtk.DropDown.new_from_strings(folders)
+        dropdown.set_selected(0)
+        box.append(dropdown)
+        note = Gtk.Label(
+            label="Sessions in that folder return to their original groups.",
+            xalign=0,
+        )
+        note.add_css_class("dim")
+        note.set_wrap(True)
+        box.append(note)
+
+        def on_response(_dialog, response):
+            if response != "remove":
+                return
+            index = int(dropdown.get_selected())
+            if 0 <= index < len(folders):
+                self.remove_custom_folder(folders[index])
+
+        present_responsive_dialog(
+            self.get_root(),
+            "Remove folder",
+            "Remove a folder created in Sessions.",
+            extra_child=box,
+            responses=[
+                ("cancel", "Cancel", None),
+                ("remove", "Remove folder", "destructive"),
+            ],
+            default_response="cancel",
+            close_response="cancel",
+            on_response=on_response,
+            desired_width=360,
+            desired_height=240,
+        )
+
+    def remove_custom_folder(self, folder):
+        folder = str(folder or "").strip()
+        if not folder:
+            return
+        self._cfg["session_folders"] = [
+            name for name in session_custom_folders(self._cfg)
+            if name != folder
+        ]
+        mapping = session_folder_map(self._cfg)
+        self._cfg["session_folder_map"] = {
+            key: value for key, value in mapping.items()
+            if value != folder
+        }
+        save_config(self._cfg)
+        self._refresh_all_sources()
 
     def continue_first(self, name=None):
         source = self.sources.get(name)
@@ -14762,8 +15065,36 @@ class MainWindow(Adw.ApplicationWindow):
             f"box-shadow: 0 0 0 1px alpha({accent}, 0.35); }}"
         )
         lines.append(
-            f".sessions-panel {{ background-color: alpha({settings_bg}, {settings_bg_alpha:.2f}); "
+            f"window.app-backdrop .sessions-panel {{ "
+            f"background-color: alpha({settings_bg}, {settings_bg_alpha:.2f}); "
             f"color: {fg}; border-right: 1px solid {border}; }}"
+        )
+        lines.append(
+            "window.app-backdrop .sessions-panel > box, "
+            "window.app-backdrop .sessions-panel stack, "
+            "window.app-backdrop .sessions-panel paned, "
+            "window.app-backdrop .sessions-panel scrolledwindow, "
+            "window.app-backdrop .sessions-panel viewport, "
+            "window.app-backdrop .sessions-panel textview, "
+            "window.app-backdrop .sessions-panel .sessions-toolbar, "
+            "window.app-backdrop .sessions-panel .session-source-bar, "
+            "window.app-backdrop .sessions-panel separator "
+            "{ background-color: transparent; background-image: none; }"
+        )
+        lines.append(
+            "window.app-backdrop .sessions-panel listbox, "
+            "window.app-backdrop .sessions-panel list "
+            f"{{ background-color: alpha({settings_bg}, 0.84); "
+            "background-image: none; }"
+        )
+        lines.append(
+            "window.app-backdrop .sessions-panel listbox > row, "
+            "window.app-backdrop .sessions-panel list row "
+            "{ background-color: transparent; background-image: none; }"
+        )
+        lines.append(
+            "window.app-backdrop .sessions-panel listbox > row:selected "
+            f"{{ background-color: alpha({accent}, 0.28); }}"
         )
         if self.cfg.get("hold_line_custom_color"):
             raw_hold = str(self.cfg.get("hold_line_color") or "").strip()
@@ -15327,7 +15658,11 @@ class MainWindow(Adw.ApplicationWindow):
         # panel, leaving the in-chat header free of tab text.
         self.view_stack.add_named(self._build_stack_page(), "settings")
         self.view_stack.add_named(self._build_chat_page(), "chat")
-        self.sessions_page = SessionsPage(self.continue_session)
+        self.sessions_page = SessionsPage(
+            self.continue_session,
+            cfg=self.cfg,
+            on_preview=self._on_session_preview,
+        )
         self.sessions_panel = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.sessions_panel.add_css_class("sessions-panel")
         self.sessions_panel.append(self.sessions_page)
@@ -15860,6 +16195,8 @@ class MainWindow(Adw.ApplicationWindow):
             and hasattr(self, "sessions_page")
         ):
             self.sessions_page.refresh()
+        elif hasattr(self, "sessions_split") and not self.sessions_split.get_show_sidebar():
+            self._clear_session_preview()
 
     def _set_sessions_panel_visible(self, visible):
         visible = bool(visible)
@@ -15871,6 +16208,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_session_toggle()
         if visible and not changed and hasattr(self, "sessions_page"):
             self.sessions_page.refresh()
+        if not visible:
+            self._clear_session_preview()
 
     def _toggle_sessions_panel(self):
         if self.view_stack.get_visible_child_name() != "chat":
@@ -15974,7 +16313,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.autostart_switch.connect("notify::active", self._on_autostart_switch)
         prefs.add(self.autostart_switch)
 
-        self.theme_group = Adw.PreferencesGroup(title="Appearance")
         self._appearance_rows = []
 
         # Theme scheme, custom base and accent now live at the top of the
@@ -16044,7 +16382,7 @@ class MainWindow(Adw.ApplicationWindow):
         theme_library_btn.set_valign(Gtk.Align.CENTER)
         theme_library_btn.connect("clicked", lambda *_: self.show_theme_library())
         self.theme_library_row.add_suffix(theme_library_btn)
-        self.theme_group.add(self.theme_library_row)
+        prefs.add(self.theme_library_row)
 
         self.app_background_row = Adw.ActionRow()
         self.app_background_row.set_title("Background image")
@@ -17349,7 +17687,6 @@ class MainWindow(Adw.ApplicationWindow):
         self.debug_group.add(restart_viewer_row)
         self.debug_group.set_visible(bool(self.cfg.get("debug_mode", False)))
 
-        page.add(self.theme_group)
         page.add(chat_group)
         page.add(avatar_group)
         page.add(self.debug_group)
@@ -17680,6 +18017,8 @@ class MainWindow(Adw.ApplicationWindow):
             pass
         fresh = reset_state_files()
         self.cfg = fresh
+        if hasattr(self, "sessions_page"):
+            self.sessions_page.set_cfg(self.cfg)
         return fresh
 
     def _perform_factory_reset(self):
@@ -20977,6 +21316,32 @@ class MainWindow(Adw.ApplicationWindow):
         self.chat_box.set_valign(Gtk.Align.START)
         self.chat_scroll.set_child(self.chat_box)
 
+        # Session-browser preview: shows the selected stored session's
+        # messages in the in-chat conversation area while the Sessions panel
+        # is open, before pressing Load. The real conversation is restored
+        # when the panel closes or the session is loaded.
+        self.session_preview_scroll = Gtk.ScrolledWindow()
+        self.session_preview_scroll.add_css_class("chat-frame")
+        self.session_preview_scroll.set_policy(
+            Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC
+        )
+        self.session_preview_scroll.set_min_content_height(40)
+        self.session_preview_scroll.set_vexpand(True)
+        self.session_preview_scroll.set_margin_start(12)
+        self.session_preview_scroll.set_margin_end(12)
+        self.session_preview_scroll.set_visible(False)
+        self.session_preview_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=10,
+            margin_top=6,
+            margin_bottom=6,
+            margin_start=6,
+            margin_end=6,
+        )
+        self.session_preview_box.set_valign(Gtk.Align.START)
+        self.session_preview_scroll.set_child(self.session_preview_box)
+        self._session_preview_active = False
+
         # The grab strip only appears while the pointer is directly over it (or
         # while it is being dragged), so the transcript stays clean otherwise.
         # The reveal itself is handled by CSS :hover and the drag class.
@@ -21305,6 +21670,7 @@ class MainWindow(Adw.ApplicationWindow):
         root.set_vexpand(True)
         root.set_child(self.avatar_slot)
         root.add_overlay(self.chat_scroll)
+        root.add_overlay(self.session_preview_scroll)
         root.add_overlay(page)
         root.add_overlay(self.chat_empty)
         root.add_overlay(self.composer_box)
@@ -21428,6 +21794,8 @@ class MainWindow(Adw.ApplicationWindow):
         cfg["minimize_to_tray"] = bool(row.get_active())
         save_config(cfg)
         self.cfg = cfg
+        if hasattr(self, "sessions_page"):
+            self.sessions_page.set_cfg(cfg)
 
     def _on_autostart_switch(self, row, _pspec):
         if self._guard:
@@ -21438,6 +21806,8 @@ class MainWindow(Adw.ApplicationWindow):
         cfg["autostart"] = enabled
         save_config(cfg)
         self.cfg = cfg
+        if hasattr(self, "sessions_page"):
+            self.sessions_page.set_cfg(cfg)
 
     def _avatar_mode(self):
         mode = str(self.cfg.get("avatar_mode") or "")
@@ -22628,16 +22998,7 @@ class MainWindow(Adw.ApplicationWindow):
         add_btn.add_css_class("flat")
         add_btn.connect("clicked", lambda *_: self._add_appearance_profile(win))
         header.pack_start(add_btn)
-        edit_btn = self._icon_label_button(
-            "document-edit-symbolic", "Edit appearance…",
-            "Edit the selected theme's appearance options"
-        )
-        edit_btn.add_css_class("flat")
-        edit_btn.connect(
-            "clicked", lambda *_: self._edit_library_appearance(win)
-        )
-        header.pack_start(edit_btn)
-        self._fit_header_action_buttons(win, [add_btn, edit_btn], breakpoint=520)
+        self._fit_header_action_buttons(win, [add_btn], breakpoint=520)
         toolbar.add_top_bar(header)
         page = Adw.PreferencesPage()
         page.set_hexpand(True)
@@ -22842,27 +23203,6 @@ class MainWindow(Adw.ApplicationWindow):
                 pass
         self._sync_theme_library_preview()
 
-    def _edit_library_appearance(self, owner=None):
-        profiles = normalize_appearance_profiles(self.cfg)
-        if not profiles:
-            self._add_appearance_profile(owner)
-            return
-        selected = self._theme_library_selected_id()
-        active = str(self.cfg.get("appearance_active_profile") or "")
-        target = next(
-            (p for p in profiles if str(p.get("id") or "") == selected), None
-        ) or next(
-            (p for p in profiles if str(p.get("id") or "") == active), None
-        ) or profiles[0]
-        self._edit_appearance_profile(target.get("id"), owner)
-
-    def _sync_theme_library_preview(self):
-        preview = getattr(self, "_theme_library_preview", None)
-        if isinstance(preview, dict):
-            draw = preview.get("draw")
-            if draw is not None:
-                draw.queue_draw()
-
     def _edit_appearance_profile(self, profile_id, owner=None):
         if self._apply_appearance_profile(profile_id) is None:
             return
@@ -22870,8 +23210,14 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _attach_appearance_controls(self, group):
         for row in getattr(self, "_appearance_rows", []):
-            if row is not None and row.get_parent() is None:
+            if row is None:
+                continue
+            try:
+                if row.get_parent() is not None:
+                    row.unparent()
                 group.add(row)
+            except Exception:  # noqa: BLE001
+                pass
 
     def show_appearance_editor(self, profile_id=None, owner=None):
         existing = getattr(self, "_appearance_editor_win", None)
@@ -22879,6 +23225,8 @@ class MainWindow(Adw.ApplicationWindow):
             try:
                 existing.close()
             except Exception:  # noqa: BLE001
+                pass
+            if getattr(self, "_appearance_editor_group", None) is not None:
                 self._close_appearance_editor()
         self._appearance_editor_profile = profile_id
         win = Adw.Window()
@@ -22928,11 +23276,12 @@ class MainWindow(Adw.ApplicationWindow):
         group = getattr(self, "_appearance_editor_group", None)
         if group is not None:
             for row in list(getattr(self, "_appearance_rows", [])):
-                if row is not None and row.get_parent() is group:
-                    try:
-                        group.remove(row)
-                    except Exception:  # noqa: BLE001
-                        pass
+                if row is None:
+                    continue
+                try:
+                    group.remove(row)
+                except Exception:  # noqa: BLE001
+                    pass
         self._appearance_editor_group = None
         self._appearance_editor_win = None
         self._appearance_editor_profile = None
@@ -24710,11 +25059,16 @@ class MainWindow(Adw.ApplicationWindow):
         mode = self._avatar_mode() if mode is None else mode
         self._sync_avatar_header_overlay()
         avatar_chat = mode == "chat"
-        chat_visible = not avatar_chat and not getattr(self, "_chat_hidden", False)
-        self.chat_scroll.set_visible(chat_visible)
+        hidden = bool(getattr(self, "_chat_hidden", False))
+        preview_active = bool(getattr(self, "_session_preview_active", False))
+        chat_visible = not avatar_chat and not hidden
+        self.chat_scroll.set_visible(chat_visible and not preview_active)
+        preview_scroll = getattr(self, "session_preview_scroll", None)
+        if preview_scroll is not None:
+            preview_scroll.set_visible(preview_active and not hidden)
         clear_float = getattr(self, "chat_clear_float", None)
         if clear_float is not None:
-            clear_float.set_visible(chat_visible)
+            clear_float.set_visible(chat_visible and not preview_active)
         self._layout_chat_overlays()
         if hasattr(self, "chat_resize_handle"):
             self.chat_resize_handle.set_visible(chat_visible)
@@ -24748,6 +25102,7 @@ class MainWindow(Adw.ApplicationWindow):
             mode != "chat"
             and not bool(getattr(self, "_chat_hidden", False))
             and not has_messages
+            and not bool(getattr(self, "_session_preview_active", False))
         )
         if bool(empty.get_visible()) != bool(visible):
             empty.set_visible(bool(visible))
@@ -24869,6 +25224,13 @@ class MainWindow(Adw.ApplicationWindow):
         elif max_scroll_h:
             footer_space = min(footer_space, max(0, max_scroll_h - 48))
         scroll.set_margin_bottom(int(max(0, footer_space)))
+        preview_scroll = getattr(self, "session_preview_scroll", None)
+        if preview_scroll is not None:
+            preview_scroll.set_margin_top(top_inset)
+            preview_scroll.set_margin_bottom(int(max(0, footer_space)))
+        preview_box = getattr(self, "session_preview_box", None)
+        if preview_box is not None:
+            preview_box.set_margin_bottom(max(6, bottom_h + 6 - footer_space))
         chat_box = getattr(self, "chat_box", None)
         if chat_box is not None:
             chat_box.set_margin_bottom(max(6, bottom_h + 6 - footer_space))
@@ -31628,6 +31990,7 @@ class MainWindow(Adw.ApplicationWindow):
         prompt = self._input_text().strip()
         if not prompt and not attachments:
             return
+        self._clear_session_preview()
         if not prompt:
             prompt = "Attached files"
         attachment_images, attachment_notes = self._attachment_context(
@@ -32509,6 +32872,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._set_chat_status("Stopped")
 
     def new_chat(self):
+        self._clear_session_preview()
         self._set_wake_activated(False)
         self._chat_token += 1
         self.stop_event.set()
@@ -32530,6 +32894,110 @@ class MainWindow(Adw.ApplicationWindow):
         self._current_local_session_id = ""
         self._reset_token_usage()
         self._set_chat_status("Ready")
+
+    def _sessions_panel_visible(self):
+        split = getattr(self, "sessions_split", None)
+        try:
+            return bool(split is not None and split.get_show_sidebar())
+        except (AttributeError, TypeError):
+            return False
+
+    def _render_session_preview(self, messages):
+        box = getattr(self, "session_preview_box", None)
+        if box is None:
+            return
+        child = box.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            box.remove(child)
+            child = nxt
+        added = 0
+        for message in (messages or [])[-120:]:
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role") or "assistant").lower()
+            raw = message.get("text")
+            if raw is None:
+                raw = message.get("content") or ""
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            if role == "assistant":
+                text = strip_reasoning_blocks(text)
+                text = strip_agent_tool_calls(text)
+                text = re.sub(
+                    r"\[\[\s*(?:appearance|theme|scene|scenery|place|avatar|movement|action|move|camera|light|lighting|face|expression|eyes|eye|gaze)\s*:[^\]]*\]\]",
+                    "",
+                    text,
+                    flags=re.I,
+                ).strip()
+                if not text:
+                    continue
+            if len(text) > 8000:
+                text = text[:8000] + "…"
+            bubble = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            bubble.add_css_class("bubble")
+            bubble.add_css_class(
+                "bubble-user" if role == "user" else "bubble-assistant"
+            )
+            label = Gtk.Label(label=text, xalign=0)
+            label.set_wrap(True)
+            label.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            label.set_selectable(True)
+            label.set_max_width_chars(90)
+            bubble.append(label)
+            wrapper = Gtk.Box()
+            wrapper.add_css_class("msg-wrap")
+            wrapper.set_halign(
+                Gtk.Align.END if role == "user" else Gtk.Align.START
+            )
+            wrapper.append(bubble)
+            box.append(wrapper)
+            added += 1
+        if not added:
+            hint = Gtk.Label(
+                label="No text messages in this session", xalign=0
+            )
+            hint.add_css_class("dim")
+            box.append(hint)
+
+    def _on_session_preview(self, chat, messages):
+        """Preview a selected session's messages in the in-chat transcript."""
+        if chat is None or not self._sessions_panel_visible():
+            self._clear_session_preview()
+            return
+        if not hasattr(self, "session_preview_scroll"):
+            return
+        was_active = bool(getattr(self, "_session_preview_active", False))
+        self._session_preview_active = True
+        self._render_session_preview(messages)
+        if self._avatar_mode() == "chat" and not was_active:
+            self._send_avatar_control(
+                {"type": "session-preview", "active": True}
+            )
+        self._apply_chat_layout()
+        self._layout_chat_overlays()
+
+    def _clear_session_preview(self):
+        """Remove the session preview and restore the active conversation."""
+        if not getattr(self, "_session_preview_active", False):
+            return
+        self._session_preview_active = False
+        box = getattr(self, "session_preview_box", None)
+        if box is not None:
+            child = box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                box.remove(child)
+                child = nxt
+        preview_scroll = getattr(self, "session_preview_scroll", None)
+        if preview_scroll is not None:
+            preview_scroll.set_visible(False)
+        if self._avatar_mode() == "chat":
+            self._send_avatar_control(
+                {"type": "session-preview", "active": False}
+            )
+        self._apply_chat_layout()
 
     def continue_session(self, chat, messages):
         """Load a stored session into the Chat tab so it can be continued."""

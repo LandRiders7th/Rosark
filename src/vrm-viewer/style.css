@@ -312,6 +312,14 @@ body.window-mode.composer-hover:not(.composer-visible) .chattools button {
   display: none;
 }
 
+/* While the GTK Sessions browser previews a stored session in the in-chat
+   conversation area, hide the renderer's own transcript and empty state. */
+body.session-previewing .chatbar,
+body.session-previewing .chat-empty {
+  display: none !important;
+  pointer-events: none !important;
+}
+
 /* In-chat empty state: the brand logo with "It Starts Here" floats just
    above the chat box until the first message is sent. Only the in-chat stage
    shows it; the separate desktop avatar window keeps a clean transcript area. */
