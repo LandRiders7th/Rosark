@@ -8,6 +8,17 @@ contextBridge.exposeInMainWorld("avatarAPI", {
   ready: () => ipcRenderer.send("avatar:ready"),
   mode: () => ipcRenderer.invoke("avatar:mode"),
   spout2Status: () => ipcRenderer.invoke("avatar:spout2-status"),
+  onSpout2Output: (callback) => {
+    ipcRenderer.on("avatar:spout2-output", (_event, active, generation) =>
+      callback(Boolean(active), Number(generation) || 0)
+    );
+  },
+  spout2OutputReady: (active, generation) =>
+    ipcRenderer.send(
+      "avatar:spout2-output-ready",
+      Boolean(active),
+      Number(generation) || 0
+    ),
   chat: (messages) => ipcRenderer.invoke("avatar:chat", messages),
   pickFiles: () => ipcRenderer.invoke("avatar:pick-files"),
   stopChat: () => ipcRenderer.send("avatar:stop-chat"),

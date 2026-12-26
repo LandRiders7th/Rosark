@@ -29,6 +29,7 @@ let liveThinking = null;
 let ttsEnabled = false;
 let chatTtsEnabled = false;
 let chatHidden = false;
+let spout2OutputActive = false;
 let composerHoverEnabled = false;
 let composerVisible = true;
 let composerPointer = null;
@@ -109,6 +110,32 @@ function applyBackground(color) {
 }
 
 applyBackground(TRANSPARENT ? "transparent" : BG);
+window.avatarAPI?.onSpout2Output?.((active, generation) => {
+  spout2OutputActive = Boolean(active);
+  document.body.classList.toggle("spout2-output", spout2OutputActive);
+  updateChatEmptyState();
+  let acknowledged = false;
+  const acknowledge = () => {
+    if (acknowledged) return;
+    acknowledged = true;
+    try {
+      window.avatarAPI?.spout2OutputReady?.(
+        spout2OutputActive,
+        Number(generation) || 0
+      );
+    } catch {
+      /* main process is going away */
+    }
+  };
+  if (!spout2OutputActive) {
+    acknowledge();
+    return;
+  }
+  // Let the compositor paint at least one frame without the brand empty
+  // state before Spout2/PipeWire capture is allowed to start.
+  requestAnimationFrame(() => requestAnimationFrame(acknowledge));
+  setTimeout(acknowledge, 150);
+});
 window.avatarAPI?.onBackground?.((color) => {
   applyBackground(color);
   if (!backgroundImage) applyLightingFromColor(color);
@@ -5521,7 +5548,13 @@ function clearChatlog() {
 
 function updateChatEmptyState() {
   if (!chatEmpty) return;
-  const inChat = MODE === "embed" || MODE === "offscreen";
+  // The brand empty state belongs to the in-chat stage only. It must never
+  // appear in previews, the desktop avatar window, or Spout2/PipeWire frames
+  // (the same renderer feeds Spout2 when its output is active).
+  const inChat =
+    !PREVIEW &&
+    !spout2OutputActive &&
+    (MODE === "embed" || MODE === "offscreen");
   const hasMessages = Boolean(
     chatlog && chatlog.querySelector(".chatmsg, .chatthinking")
   );

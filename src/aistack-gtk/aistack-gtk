@@ -25779,8 +25779,8 @@ class MainWindow(Adw.ApplicationWindow):
         """Show the brand empty state on the main-window chat when it is empty.
 
         The in-chat avatar stage draws its own copy over the shared transcript,
-        so this GTK overlay is used only when the GTK transcript is visible
-        (avatar Off or separate desktop avatar).
+        so this GTK overlay is shown only when the avatar renderer is Off. The
+        desktop avatar keeps the brand off its own transcript as well.
         """
         empty = getattr(self, "chat_empty", None)
         if empty is None:
@@ -25790,7 +25790,7 @@ class MainWindow(Adw.ApplicationWindow):
             getattr(self, "_collapsed_bubble", None)
         )
         visible = (
-            mode != "chat"
+            mode == "off"
             and not bool(getattr(self, "_chat_hidden", False))
             and not has_messages
             and not bool(getattr(self, "_session_preview_active", False))

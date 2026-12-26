@@ -1657,6 +1657,9 @@ let spout2Process = null;
 let spout2Kind = "";
 let spout2Size = "";
 let spout2Enabled = false;
+let lastSpout2OutputNotified = null;
+let spout2OutputGeneration = 0;
+let spout2CaptureReady = true;
 let spout2FailedAt = 0;
 let spout2LastError = "";
 let spout2AvailableCache = null;
@@ -1907,7 +1910,21 @@ function syncSpout2Config() {
     (Boolean(cfg.debug_mode) &&
       cfg.spout2_preview !== false &&
       Boolean(cfg.spout2_enabled));
-  spout2Enabled = Boolean(cfg.spout2_enabled) && previewAllowed;
+  const nextSpout2Enabled = Boolean(cfg.spout2_enabled) && previewAllowed;
+  if (lastSpout2OutputNotified !== nextSpout2Enabled) {
+    spout2Enabled = nextSpout2Enabled;
+    lastSpout2OutputNotified = spout2Enabled;
+    spout2OutputGeneration += 1;
+    // The offscreen renderer feeds Spout2 as well as the in-chat stage. Make
+    // it hide the brand empty state first and acknowledge before any frame is
+    // handed to the Spout2/PipeWire pipeline, so the logo never leaks out.
+    spout2CaptureReady = mode !== "offscreen";
+    sendToRenderer(
+      "avatar:spout2-output",
+      spout2Enabled,
+      spout2OutputGeneration
+    );
+  }
   if (!spout2Enabled) {
     if (spout2Process) spout2Stop();
     // Turning the output off clears the retry state so re-enabling starts
@@ -1917,7 +1934,8 @@ function syncSpout2Config() {
     return;
   }
   if (mode === "offscreen") {
-    // Frames are fed from the offscreen paint handler.
+    // Frames are fed from the offscreen paint handler once the renderer has
+    // confirmed the brand empty state is hidden.
     return;
   }
   if (windowResizeActive) return;
@@ -2490,7 +2508,9 @@ function createWindow() {
         frameConnected &&
         frameSocket &&
         frameSocket.writable;
-      if (!needFrame && !spout2Enabled) return;
+      const needSpout2Frame =
+        spout2Enabled && (mode !== "offscreen" || spout2CaptureReady);
+      if (!needFrame && !needSpout2Frame) return;
       lastFrameAt = now;
       try {
         const size = image.getSize();
@@ -2521,7 +2541,7 @@ function createWindow() {
         if (needFrame) {
           sendSocketFrame(pixelWidth, pixelHeight, stride, bitmap);
         }
-        if (spout2Enabled) {
+        if (needSpout2Frame) {
           const sizeKey = `${pixelWidth}x${pixelHeight}`;
           if (
             !spout2Process ||
@@ -2708,7 +2728,16 @@ function createWindow() {
   }, 2000);
 
   win.webContents.on("did-finish-load", () => {
-    if (mode === "offscreen") sendStatus({ type: "ready" });
+    if (mode === "offscreen") {
+      sendStatus({ type: "ready" });
+      spout2CaptureReady = false;
+    }
+    lastSpout2OutputNotified = null;
+    try {
+      syncSpout2Config();
+    } catch {
+      /* config unavailable yet */
+    }
     if (mode === "window" && !preview) showFloatingWindow();
     sendToRenderer("avatar:settings", readChatSettings());
     sendToRenderer(
@@ -6141,6 +6170,13 @@ ipcMain.on("avatar:pin", (_event, enabled) => {
 });
 
 ipcMain.handle("avatar:mode", () => mode);
+
+ipcMain.on("avatar:spout2-output-ready", (_event, active, generation) => {
+  if (mode !== "offscreen") return;
+  if (!spout2Enabled || !active) return;
+  if ((Number(generation) || 0) !== spout2OutputGeneration) return;
+  spout2CaptureReady = true;
+});
 
 // Expose the current Spout2/PipeWire output state so the GTK settings page can
 // explain exactly what is missing when a consumer does not pick up the source.

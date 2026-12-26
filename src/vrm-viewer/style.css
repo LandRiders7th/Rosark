@@ -322,7 +322,8 @@ body.session-previewing .chat-empty {
 
 /* In-chat empty state: the brand logo with "It Starts Here" floats just
    above the chat box until the first message is sent. Only the in-chat stage
-   shows it; the separate desktop avatar window keeps a clean transcript area. */
+   shows it; previews, the separate desktop avatar window and Spout2/PipeWire
+   output stay clean. */
 .chat-empty {
   position: absolute;
   left: 0;
@@ -358,7 +359,9 @@ body.session-previewing .chat-empty {
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
-body.window-mode .chat-empty {
+body.window-mode .chat-empty,
+body.preview-mode .chat-empty,
+body.spout2-output .chat-empty {
   display: none !important;
 }
 
