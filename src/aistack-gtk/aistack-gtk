@@ -1896,6 +1896,7 @@ CSS = """
 }
 .sessions-panel {
     border-right: 1px solid alpha(@theme_fg_color, 0.14);
+    box-shadow: 4px 0 18px alpha(black, 0.35);
 }
 .chat-progress {
     min-height: 6px;
@@ -15719,10 +15720,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.sessions_split = Adw.OverlaySplitView()
         self.sessions_split.set_sidebar(self.sessions_panel)
         self.sessions_split.set_content(self.view_stack)
-        # Side-by-side so sidebar-width-fraction is honored. Stored as a
-        # fraction of the window: 1/8 by default, scalable via the edge grip.
-        # Phone-sized windows raise the floor to half the window width.
-        self.sessions_split.set_collapsed(False)
+        # Collapsed keeps the panel as an overlay above the main content so
+        # opening it never resizes or reflows the chat/settings behind it.
+        # Its width is still stored as a fraction of the window (1/8 default,
+        # scalable via the edge grip; phone-sized windows use at least half).
+        self.sessions_split.set_collapsed(True)
         self.sessions_split.set_show_sidebar(False)
         self.sessions_split.set_sidebar_width_fraction(self._sessions_fraction)
         self.sessions_split.set_min_sidebar_width(0)
@@ -15853,14 +15855,19 @@ class MainWindow(Adw.ApplicationWindow):
         min_frac, max_frac = self._sessions_fraction_bounds(width, height)
         target = max(min_frac, min(max_frac, stored))
         try:
+            split.set_sidebar_width_fraction(target)
             if split.get_collapsed():
-                split.set_collapsed(False)
-            split.set_min_sidebar_width(int(round(width * min_frac)))
-            split.set_max_sidebar_width(
-                max(660, int(round(width * max_frac)))
-            )
-            if abs(float(split.get_sidebar_width_fraction()) - target) > 0.0005:
-                split.set_sidebar_width_fraction(target)
+                # In collapsed (overlay) mode Adw uses min/max sidebar width
+                # instead of the fraction. Pin that width to the desired
+                # fraction of the window so the panel floats over the content.
+                target_px = max(1, int(round(width * target)))
+                split.set_min_sidebar_width(target_px)
+                split.set_max_sidebar_width(target_px)
+            else:
+                split.set_min_sidebar_width(int(round(width * min_frac)))
+                split.set_max_sidebar_width(
+                    max(660, int(round(width * max_frac)))
+                )
         except (AttributeError, TypeError, ValueError):
             pass
 
