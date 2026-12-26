@@ -15,6 +15,8 @@ The project is entirely self-contained in this folder:
 - **`rosark`** — CLI companion (`rosark status`, `rosark up`, `rosark doctor`, …).
 - **`vrm-viewer`** — Electron renderer for VRM avatars with a chatbox, TTS,
   desktop mode, selfie awareness and optional Spout2/PipeWire output for OBS.
+  
+<iframe width="560" height="315" src="https://www.youtube.com/embed/hw9duU24doY?si=fRChL6ZiOCA4ce5X&amp;start=1976" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 
 ## Quick start
 
