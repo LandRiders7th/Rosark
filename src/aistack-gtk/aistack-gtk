@@ -15692,7 +15692,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.sessions_split.set_content(self.view_stack)
         self.sessions_split.set_collapsed(True)
         self.sessions_split.set_show_sidebar(False)
-        self.sessions_split.set_sidebar_width_fraction(1.0 / 3.0)
+        self.sessions_split.set_sidebar_width_fraction(0.25)
         # A small minimum keeps the window resizable on narrow screens; the
         # fraction is raised dynamically when the window is phone-sized.
         self.sessions_split.set_min_sidebar_width(0)
@@ -16271,7 +16271,7 @@ class MainWindow(Adw.ApplicationWindow):
             self._apply_responsive_layout(width, height)
         if width > 0 and hasattr(self, "sessions_split"):
             try:
-                fraction = 1.0 / 3.0
+                fraction = 0.25
                 if abs(
                     float(self.sessions_split.get_sidebar_width_fraction())
                     - fraction

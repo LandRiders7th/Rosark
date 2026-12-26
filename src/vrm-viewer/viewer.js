@@ -3978,9 +3978,10 @@ function startBubbleReveal(bubble, text, starts, durationMs) {
 function revealStep() {
   const reveal = speechReveal;
   if (!reveal) return;
-  const elapsed = speechAudio
-    ? speechAudio.currentTime * 1000
-    : performance.now() - reveal.startedAt;
+  // Advance on wall-clock time rather than relying on audio currentTime:
+  // the bubble must finish revealing even when playback is delayed, muted,
+  // or unavailable (e.g. no audio device in an offscreen viewer).
+  const elapsed = performance.now() - reveal.startedAt;
   while (
     reveal.index < reveal.words.length &&
     (!reveal.times || elapsed >= reveal.times[reveal.index])
@@ -4215,7 +4216,6 @@ function speakText(text, bubble = null, meta = {}) {
   if (bubble) {
     speechPendingBubble = bubble;
     speechPendingText = visibleChatText(text) || String(text || "");
-    setBubbleText(bubble, "");
   } else {
     speechPendingBubble = null;
     speechPendingText = "";
