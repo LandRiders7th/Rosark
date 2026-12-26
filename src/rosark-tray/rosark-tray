@@ -10,10 +10,12 @@ import fcntl
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 import cairo
 
@@ -69,8 +71,84 @@ DESKTOP_FILE = os.path.join(
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "rosark")
 MIC_STATE_PATH = os.path.join(STATE_DIR, "mic-meter.json")
 LOCK_PATH = os.path.join(STATE_DIR, "tray.lock")
+ROSARK_GITHUB_URL = "https://github.com/LandRiders7th/Rosark"
+ROSARK_VERSION_URL = (
+    "https://raw.githubusercontent.com/LandRiders7th/Rosark/main/VERSION"
+)
 
 _lock_handle = None
+
+
+def _read_local_version():
+    for path in (
+        os.path.join(_REPO_ROOT, "VERSION"),
+        os.path.join(_SYSTEM_PREFIX, "share", "rosark", "VERSION"),
+        os.path.join(
+            os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")),
+            "rosark",
+            "VERSION",
+        ),
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                value = handle.readline().strip()
+        except OSError:
+            continue
+        if value:
+            return value[:40]
+    return "1.0"
+
+
+APP_VERSION = _read_local_version()
+
+
+def parse_version_key(value):
+    text = str(value or "").strip().lstrip("vV")
+    match = re.match(r"^(\d+(?:\.\d+)*)", text)
+    if not match:
+        return ()
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def is_newer_remote_version(remote, local=None):
+    local_key = parse_version_key(APP_VERSION if local is None else local)
+    remote_key = parse_version_key(remote)
+    if not local_key or not remote_key:
+        return False
+    length = max(len(local_key), len(remote_key))
+    local_key += (0,) * (length - len(local_key))
+    remote_key += (0,) * (length - len(remote_key))
+    return remote_key > local_key
+
+
+def fetch_latest_github_version(timeout=4.0):
+    request = urllib.request.Request(
+        ROSARK_VERSION_URL,
+        headers={
+            "User-Agent": f"Rosark/{APP_VERSION}",
+            "Cache-Control": "no-cache",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(128)
+    text = raw.decode("utf-8", "replace").strip()
+    return text.splitlines()[0].strip() if text else ""
+
+
+def open_external_url(uri):
+    target = str(uri or "")
+    if not target.startswith(("http://", "https://")):
+        return False
+    try:
+        subprocess.Popen(
+            ["xdg-open", target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+    return True
 
 
 def read_json(path, fallback):
@@ -699,6 +777,18 @@ def main():
 
     menu = Gtk.Menu()
 
+    update_item = Gtk.MenuItem(label="Update available")
+    update_item.set_no_show_all(True)
+    update_item.hide()
+    update_item.connect(
+        "activate", lambda _w: open_external_url(ROSARK_GITHUB_URL)
+    )
+    menu.append(update_item)
+    update_separator = Gtk.SeparatorMenuItem()
+    update_separator.set_no_show_all(True)
+    update_separator.hide()
+    menu.append(update_separator)
+
     settings_item = Gtk.MenuItem(label="Settings")
     settings_item.connect("activate", lambda _w: app_action("settings"))
     menu.append(settings_item)
@@ -779,10 +869,59 @@ def main():
     quit_item.connect("activate", lambda _w: (app_action("quit"), Gtk.main_quit()))
     menu.append(quit_item)
 
+    update_state = {"running": False, "checked": 0.0, "remote": ""}
+
+    def apply_update_item(remote):
+        if is_newer_remote_version(remote):
+            latest = str(remote).strip().lstrip("vV")
+            update_item.set_label(f"Update available · v{latest}")
+            update_item.set_tooltip_text(
+                f"Rosark v{latest} is available — open GitHub"
+            )
+            update_item.show()
+            update_separator.show()
+        else:
+            update_item.hide()
+            update_separator.hide()
+
+    def refresh_update_item(force=False):
+        now = time.monotonic()
+        if update_state["running"]:
+            return
+        if (
+            not force
+            and update_state["remote"]
+            and now - update_state["checked"] < 300.0
+        ):
+            apply_update_item(update_state["remote"])
+            return
+        update_state["running"] = True
+
+        def work():
+            try:
+                remote = fetch_latest_github_version()
+            except Exception:  # noqa: BLE001
+                remote = ""
+
+            def done():
+                update_state["running"] = False
+                update_state["checked"] = time.monotonic()
+                update_state["remote"] = remote
+                apply_update_item(remote)
+                return False
+
+            GLib.idle_add(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    refresh_update_item(force=True)
     menu.show_all()
+    update_item.hide()
+    update_separator.hide()
 
     def popup_menu(item, button, activate_time):
         refresh_voice_item()
+        refresh_update_item()
         menu.popup(
             None,
             None,

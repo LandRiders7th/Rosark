@@ -139,6 +139,26 @@ def fetch_latest_github_version(timeout=4.0):
     return text.splitlines()[0].strip() if text else ""
 
 
+def open_external_url(uri):
+    """Open an http(s) URL in the desktop browser."""
+    target = str(uri or "")
+    if not target.startswith(("http://", "https://")):
+        return False
+    try:
+        Gio.AppInfo.launch_default_for_uri(target, None)
+    except (GLib.Error, AttributeError, TypeError):
+        try:
+            subprocess.Popen(
+                ["xdg-open", target],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+    return True
+
+
 CONFIG_DIR = os.path.join(HOME, ".config/rosark")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 CHAT_STORE_FILE = os.path.join(CONFIG_DIR, "avatar-chat.json")
@@ -1780,6 +1800,9 @@ CSS = """
     padding-left: 4px;
     padding-right: 4px;
     min-height: 24px;
+}
+.update-indicator {
+    color: @accent_color;
 }
 .settings-section-group > box > .header,
 .settings-section-header {
@@ -14828,9 +14851,14 @@ class MainWindow(Adw.ApplicationWindow):
         if avatar_env in ("off", "chat", "desktop"):
             self.cfg["avatar_mode"] = avatar_env
         self._window_minimized_cache = False
+        self._latest_remote_version = ""
+        self._update_last_check = 0.0
+        self._update_check_running = False
+        self._update_callbacks = []
         self._install_css()
         self._apply_theme()
         self._build_ui()
+        self._check_github_update()
         self._refresh_settings_visibility()
         self._update_thinking_visibility()
         self.connect("close-request", self._on_close_request)
@@ -15790,7 +15818,24 @@ class MainWindow(Adw.ApplicationWindow):
         menu.append("About", "win.about")
         menu.append("Quit", "win.quit")
         menu_btn.set_menu_model(menu)
-        header.pack_end(menu_btn)
+        header_actions = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=4
+        )
+        self.update_indicator_btn = Gtk.Button.new_from_icon_name(
+            "software-update-available-symbolic"
+        )
+        self.update_indicator_btn.add_css_class("flat")
+        self.update_indicator_btn.add_css_class("update-indicator")
+        self.update_indicator_btn.set_tooltip_text("Update available")
+        self.update_indicator_btn.set_valign(Gtk.Align.CENTER)
+        self.update_indicator_btn.set_visible(False)
+        self.update_indicator_btn.connect(
+            "clicked",
+            lambda *_a: open_external_url(ROSARK_GITHUB_URL),
+        )
+        header_actions.append(self.update_indicator_btn)
+        header_actions.append(menu_btn)
+        header.pack_end(header_actions)
 
         for name, cb in (
             ("settings", lambda: self.view_stack.set_visible_child_name("settings")),
@@ -22175,6 +22220,64 @@ class MainWindow(Adw.ApplicationWindow):
             default_response="close",
             close_response="close",
         )
+
+    def _apply_update_indicators(self, remote_version):
+        newer = is_newer_remote_version(remote_version)
+        btn = getattr(self, "update_indicator_btn", None)
+        if btn is None:
+            return
+        if newer:
+            latest = str(remote_version).strip().lstrip("vV")
+            btn.set_tooltip_text(
+                f"Rosark v{latest} is available — click to open GitHub"
+            )
+            btn.set_visible(True)
+        else:
+            btn.set_visible(False)
+
+    def _check_github_update(self, callback=None, force=False):
+        if callback is not None:
+            if not hasattr(self, "_update_callbacks"):
+                self._update_callbacks = []
+            self._update_callbacks.append(callback)
+        if bool(getattr(self, "_update_check_running", False)):
+            return
+        cached = str(getattr(self, "_latest_remote_version", "") or "")
+        last = float(getattr(self, "_update_last_check", 0.0) or 0.0)
+        if not force and cached and (time.monotonic() - last) < 300.0:
+            self._apply_update_indicators(cached)
+            callbacks = list(getattr(self, "_update_callbacks", []) or [])
+            self._update_callbacks = []
+            for cb in callbacks:
+                try:
+                    cb(cached)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
+        self._update_check_running = True
+
+        def work():
+            try:
+                return fetch_latest_github_version()
+            except Exception:  # noqa: BLE001
+                return ""
+
+        def done(remote):
+            self._update_check_running = False
+            remote = str(remote or "").strip()
+            self._latest_remote_version = remote
+            self._update_last_check = time.monotonic()
+            self._apply_update_indicators(remote)
+            callbacks = list(getattr(self, "_update_callbacks", []) or [])
+            self._update_callbacks = []
+            for cb in callbacks:
+                try:
+                    cb(remote)
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+
+        self._run_async(work, done)
 
     def _run_async(self, work, done):
         def worker():
@@ -34217,20 +34320,7 @@ class MainWindow(Adw.ApplicationWindow):
         content.append(version)
 
         def on_details_link(_label, uri):
-            target = str(uri or "")
-            if target.startswith(("http://", "https://")):
-                try:
-                    Gio.AppInfo.launch_default_for_uri(target, None)
-                except (GLib.Error, AttributeError, TypeError):
-                    try:
-                        subprocess.Popen(
-                            ["xdg-open", target],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            start_new_session=True,
-                        )
-                    except OSError:
-                        pass
+            open_external_url(uri)
             return True
 
         update_btn = Gtk.Button()
@@ -34294,12 +34384,6 @@ class MainWindow(Adw.ApplicationWindow):
         except (AttributeError, TypeError):
             pass
 
-        def fetch_update_version():
-            try:
-                return fetch_latest_github_version()
-            except Exception:  # noqa: BLE001
-                return ""
-
         def show_update_if_newer(remote_version):
             if state.get("closed"):
                 return False
@@ -34314,7 +34398,7 @@ class MainWindow(Adw.ApplicationWindow):
                 update_btn.set_visible(False)
             return False
 
-        self._run_async(fetch_update_version, show_update_if_newer)
+        self._check_github_update(show_update_if_newer)
 
         def on_version_pressed(_gesture, _pressed, _x, _y):
             now = time.monotonic()
