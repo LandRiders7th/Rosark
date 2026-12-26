@@ -16,8 +16,7 @@ The project is entirely self-contained in this folder:
 - **`vrm-viewer`** — Electron renderer for VRM avatars with a chatbox, TTS,
   desktop mode, selfie awareness and optional Spout2/PipeWire output for OBS.
   
-As seen in [(https://www.youtube.com/embed/hw9duU24doY?si=fRChL6ZiOCA4ce5X&start=1976)](https://www.youtube.com/embed/hw9duU24doY?si=fRChL6ZiOCA4ce5X&amp;controls=0&amp;start=1976)
-](This live stream)
+As seen in https://www.youtube.com/live/hw9duU24doY?si=rxjU70xamT4dXptr
 
 ## Quick start
 
