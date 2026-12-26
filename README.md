@@ -4,15 +4,15 @@
 
 # Rosark
 
-A local desktop control center for AI models, tools, MCP servers, chat and VRM
+A local desktop control center for AI models, tools, MCP servers, chat and
 avatars.
 
 The project is entirely self-contained in this folder:
 
-- **`aistack-gtk`** — GTK 4 / libadwaita app: Chat, Settings, Sessions,
+- **`rosark-gtk`** — GTK 4 / libadwaita app: Chat, Settings, Sessions,
   Libraries (avatars, wardrobe, movements), Tools and MCP control.
-- **`aistack-tray`** — system tray helper with quick actions and a voice meter.
-- **`aistack`** — CLI companion (`aistack status`, `aistack up`, `aistack doctor`, …).
+- **`rosark-tray`** — system tray helper with quick actions and a voice meter.
+- **`rosark`** — CLI companion (`rosark status`, `rosark up`, `rosark doctor`, …).
 - **`vrm-viewer`** — Electron renderer for VRM avatars with a chatbox, TTS,
   desktop mode, selfie awareness and optional Spout2/PipeWire output for OBS.
 
@@ -32,9 +32,9 @@ search), and the backends you want to manage (`opencode`, `lms`, `hermes`,
 Run straight from the checkout:
 
 ```bash
-./src/aistack-gtk/aistack-gtk      # GUI
-./src/aistack/aistack --help       # CLI
-./src/aistack-tray/aistack-tray    # tray helper
+./src/rosark-gtk/rosark-gtk      # GUI
+./src/rosark/rosark --help       # CLI
+./src/rosark-tray/rosark-tray    # tray helper
 ```
 
 Or install menu entries and command symlinks into `~/.local`:
@@ -47,7 +47,7 @@ Or install menu entries and command symlinks into `~/.local`:
 
 ## Configuration
 
-Settings live in `~/.config/aistack/` (`config.json`, `avatar-chat.json`,
+Settings live in `~/.config/rosark/` (`config.json`, `avatar-chat.json`,
 `sessions/`, optional API keys). Nothing in that folder is part of this
 repository, so your keys and chats are never committed.
 
@@ -55,9 +55,9 @@ repository, so your keys and chats are never committed.
 
 ```
 src/
-  aistack/            CLI (bash)
-  aistack-gtk/        GTK 4 / libadwaita desktop app (Python)
-  aistack-tray/       tray helper (Python + Gtk)
+  rosark/            CLI (bash)
+  rosark-gtk/        GTK 4 / libadwaita desktop app (Python)
+  rosark-tray/       tray helper (Python + Gtk)
   vrm-viewer/         Electron VRM viewer (JS, HTML, CSS, three.js, VRMA clips)
 share/
   applications/       .desktop entries

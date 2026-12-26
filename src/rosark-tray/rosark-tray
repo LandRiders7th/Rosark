@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""aistack-tray — system-tray helper for Rosark.
+"""rosark-tray — system-tray helper for Rosark.
 
 Runs in its own GTK3 process and talks to the GTK4 main app over the session
 bus via `gapplication action`. The tray icon mirrors the in-chat voice meter,
@@ -49,12 +49,12 @@ def _repo_or_installed(relative, fallback):
     return fallback
 
 
-AISTACK = _repo_or_installed("aistack/aistack", os.path.join(_SYSTEM_PREFIX, "bin/aistack"))
-GTK_APP = _repo_or_installed("aistack-gtk/aistack-gtk", os.path.join(_SYSTEM_PREFIX, "bin/aistack-gtk"))
-CONFIG_FILE = os.path.join(HOME, ".config/aistack/config.json")
+ROSARK = _repo_or_installed("rosark/rosark", os.path.join(_SYSTEM_PREFIX, "bin/rosark"))
+GTK_APP = _repo_or_installed("rosark-gtk/rosark-gtk", os.path.join(_SYSTEM_PREFIX, "bin/rosark-gtk"))
+CONFIG_FILE = os.path.join(HOME, ".config/rosark/config.json")
 ICON_PATH = os.path.join(
     os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share")),
-    "aistack",
+    "rosark",
     "rosark-tray.png",
 )
 if not os.path.exists(ICON_PATH):
@@ -62,11 +62,11 @@ if not os.path.exists(ICON_PATH):
     if os.path.exists(_icon):
         ICON_PATH = _icon
     else:
-        ICON_PATH = os.path.join(_SYSTEM_PREFIX, "share/aistack/rosark-tray.png")
+        ICON_PATH = os.path.join(_SYSTEM_PREFIX, "share/rosark/rosark-tray.png")
 DESKTOP_FILE = os.path.join(
     HOME, ".local/share/applications/io.github.rosark.Rosark.desktop"
 )
-STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "aistack")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "rosark")
 MIC_STATE_PATH = os.path.join(STATE_DIR, "mic-meter.json")
 LOCK_PATH = os.path.join(STATE_DIR, "tray.lock")
 
@@ -524,7 +524,7 @@ def single_instance():
 def run_cli(args, timeout=60):
     try:
         return subprocess.run(
-            [AISTACK, *args], capture_output=True, text=True, timeout=timeout
+            [ROSARK, *args], capture_output=True, text=True, timeout=timeout
         )
     except Exception:  # noqa: BLE001
         return None

@@ -72,17 +72,17 @@ const spout2Client = (
     .replace(/^-+|-+$/g, "") || (preview ? "Rosark-Preview" : "Rosark-Avatar")
 );
 const transparent = arg("transparent", mode === "window" ? "1" : "0") !== "0";
-const stateFile = path.join(os.homedir(), ".config", "aistack", "avatar-window.json");
-const bgFile = path.join(os.homedir(), ".config", "aistack", "avatar-bg.json");
-const configFile = path.join(os.homedir(), ".config", "aistack", "config.json");
+const stateFile = path.join(os.homedir(), ".config", "rosark", "avatar-window.json");
+const bgFile = path.join(os.homedir(), ".config", "rosark", "avatar-bg.json");
+const configFile = path.join(os.homedir(), ".config", "rosark", "config.json");
 const avatarSelfieFile = path.join(
   os.homedir(),
   ".cache",
-  "aistack",
+  "rosark",
   "avatar-selfie.png"
 );
-const chatStoreFile = path.join(os.homedir(), ".config", "aistack", "avatar-chat.json");
-const lmKeyFile = path.join(os.homedir(), ".config", "aistack", "lmstudio.key");
+const chatStoreFile = path.join(os.homedir(), ".config", "rosark", "avatar-chat.json");
+const lmKeyFile = path.join(os.homedir(), ".config", "rosark", "lmstudio.key");
 const hermesKeyFile = path.join(
   os.homedir(),
   ".hermes",
@@ -90,8 +90,8 @@ const hermesKeyFile = path.join(
   "llamacpp",
   ".api_key"
 );
-const AISTACK = process.env.AISTACK_CLI || path.join(os.homedir(), ".local", "bin", "aistack");
-const AISTACK_GTK = path.join(os.homedir(), ".local", "bin", "aistack-gtk");
+const ROSARK = process.env.ROSARK_CLI || path.join(os.homedir(), ".local", "bin", "rosark");
+const ROSARK_GTK = path.join(os.homedir(), ".local", "bin", "rosark-gtk");
 const IMAGE_FILE_RE =
   /\.(png|jpe?g|jpe|jfif|webp|gif|bmp|tiff?|avif|ico|cur|svgz?|heic|heif|jxl|qoi|tga|pnm|pbm|pgm|ppm|dds|xpm|xbm)$/i;
 const BROWSER_IMAGE_EXTS = new Set([
@@ -282,7 +282,7 @@ const AVATAR_LIBRARY_DIR = path.join(
   os.homedir(),
   ".local",
   "share",
-  "aistack",
+  "rosark",
   "avatars"
 );
 
@@ -601,7 +601,7 @@ const LIGHT_THEME_COLORS = {
   border: "#d9d5de",
 };
 
-// Mirrors custom_palette() in aistack-gtk so the separate-window chat box uses
+// Mirrors custom_palette() in rosark-gtk so the separate-window chat box uses
 // the exact same card, border and text colors as the in-chat GTK composer.
 function rgbToHls(r, g, b) {
   const max = Math.max(r, g, b);
@@ -1012,7 +1012,7 @@ function synthesizePico(bin, text, voice) {
   return new Promise((resolve, reject) => {
     const tmp = path.join(
       os.tmpdir(),
-      `aistack-tts-${process.pid}-${Date.now()}-${Math.random()
+      `rosark-tts-${process.pid}-${Date.now()}-${Math.random()
         .toString(36)
         .slice(2, 8)}.wav`
     );
@@ -1082,7 +1082,7 @@ function synthesizePocket(bin, text, voice, cpu = false) {
   return new Promise((resolve, reject) => {
     const tmp = path.join(
       os.tmpdir(),
-      `aistack-tts-${process.pid}-${Date.now()}-${Math.random()
+      `rosark-tts-${process.pid}-${Date.now()}-${Math.random()
         .toString(36)
         .slice(2, 8)}.wav`
     );
@@ -2948,10 +2948,10 @@ function createWindow() {
   win.on("resize", onWindowResize);
 }
 
-function runAistack(args, timeout = 90000) {
+function runRosark(args, timeout = 90000) {
   return new Promise((resolve) => {
     execFile(
-      AISTACK,
+      ROSARK,
       args,
       { timeout, maxBuffer: 16 * 1024 * 1024 },
       (error, stdout) => resolve(error ? "" : String(stdout || ""))
@@ -2959,14 +2959,14 @@ function runAistack(args, timeout = 90000) {
   });
 }
 
-function runAistackGtk(args, timeout = 20000) {
+function runRosarkGtk(args, timeout = 20000) {
   return new Promise((resolve) => {
-    if (!fs.existsSync(AISTACK_GTK)) {
+    if (!fs.existsSync(ROSARK_GTK)) {
       resolve("");
       return;
     }
     execFile(
-      AISTACK_GTK,
+      ROSARK_GTK,
       args,
       { timeout, maxBuffer: 4 * 1024 * 1024 },
       (error, stdout) => resolve(error ? "" : String(stdout || ""))
@@ -4061,7 +4061,7 @@ async function runWindowTool(event, cfg, name, args) {
       return { ok: false, name, text: "The user denied this tool action." };
     }
   }
-  const raw = await runAistackGtk(
+  const raw = await runRosarkGtk(
     ["--agent-tool", JSON.stringify({ name, args })],
     900000
   );
@@ -4292,7 +4292,7 @@ async function pickBackend(preferVision = false, allowVisionFallback = false) {
       vision: Boolean(cfg.external_api_vision),
     };
   }
-  const loadedRaw = await runAistack(["models", "--json"]);
+  const loadedRaw = await runRosark(["models", "--json"]);
   let data = {};
   try {
     data = JSON.parse(loadedRaw);
@@ -4422,7 +4422,7 @@ async function pickBackend(preferVision = false, allowVisionFallback = false) {
     }
   }
 
-  const statusRaw = await runAistack(["status", "--json"]);
+  const statusRaw = await runRosark(["status", "--json"]);
   let hermesUp = false;
   try {
     for (const comp of JSON.parse(statusRaw).components || []) {
@@ -5231,7 +5231,7 @@ async function fetchMcpToolDefinitions(cfg = {}) {
     return mcpDefinitionsCache.definitions;
   }
   try {
-    const raw = await runAistackGtk(["--mcp-tools"], 22000);
+    const raw = await runRosarkGtk(["--mcp-tools"], 22000);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -5353,7 +5353,7 @@ async function avatarChat(event, messages) {
   // saved session, so the floating avatar chat can resume work too.
   let pickup = null;
   if (last && last.role === "user" && SESSION_PICKUP_RE.test(last.content)) {
-    const raw = await runAistackGtk(["--pickup", last.content], 25000);
+    const raw = await runRosarkGtk(["--pickup", last.content], 25000);
     try {
       pickup = raw ? JSON.parse(raw) : null;
     } catch {
@@ -5676,7 +5676,7 @@ async function avatarChat(event, messages) {
       // LM Studio can load a model on demand, but older builds need an explicit
       // load first. Retry once after asking the Rosark CLI to load it.
       if (!result.ok && backend.backend === "lmstudio" && !backend.loaded) {
-        await runAistack(["load", backend.id], 600000);
+        await runRosark(["load", backend.id], 600000);
         const retryController = new AbortController();
         activeChatController = retryController;
         try {

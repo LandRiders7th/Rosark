@@ -8,10 +8,10 @@ Features
   * Minimize to system tray, optional start-at-login
   * Model browser, logs, theme and avatar settings
 
-Run:  aistack-gtk [--minimized]
-      aistack-gtk --check
-      aistack-gtk --ask "prompt" [--task code|quick|reasoning|general|vision]
-      aistack-gtk --pickup "resume my last session"   (JSON session context)
+Run:  rosark-gtk [--minimized]
+      rosark-gtk --check
+      rosark-gtk --ask "prompt" [--task code|quick|reasoning|general|vision]
+      rosark-gtk --pickup "resume my last session"   (JSON session context)
 """
 
 import atexit
@@ -78,13 +78,13 @@ HOME = os.path.expanduser("~")
 # still finds the repo), then fall back to the classic ~/.local install.
 _SRC_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _SYSTEM_PREFIX = os.path.join(HOME, ".local")
-CONFIG_DIR = os.path.join(HOME, ".config/aistack")
+CONFIG_DIR = os.path.join(HOME, ".config/rosark")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 CHAT_STORE_FILE = os.path.join(CONFIG_DIR, "avatar-chat.json")
-AISTACK_SESSIONS_DIR = os.path.join(CONFIG_DIR, "sessions")
+ROSARK_SESSIONS_DIR = os.path.join(CONFIG_DIR, "sessions")
 STATE_DIR = os.path.join(
     os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")),
-    "aistack",
+    "rosark",
 )
 MIC_METER_STATE = os.path.join(STATE_DIR, "mic-meter.json")
 LM_KEY_FILE = os.path.join(CONFIG_DIR, "lmstudio.key")
@@ -105,19 +105,19 @@ GPT4ALL_SESSION_DBS = (
     os.path.join(HOME, ".local/share/gpt4all/chat.db"),
     os.path.join(HOME, ".config/gpt4all/chat.db"),
 )
-AUTOSTART_FILE = os.path.join(HOME, ".config/autostart/aistack.desktop")
+AUTOSTART_FILE = os.path.join(HOME, ".config/autostart/rosark.desktop")
 AVATAR_VIEWER = os.path.join(_SRC_ROOT, "vrm-viewer")
 if not os.path.isdir(AVATAR_VIEWER):
-    AVATAR_VIEWER = os.path.join(_SYSTEM_PREFIX, "share", "aistack", "vrm-viewer")
+    AVATAR_VIEWER = os.path.join(_SYSTEM_PREFIX, "share", "rosark", "vrm-viewer")
 WORD_TIMINGS_SCRIPT = os.path.join(AVATAR_VIEWER, "word-timings.py")
-AVATAR_SELFIE_FILE = os.path.join(HOME, ".cache/aistack/avatar-selfie.png")
+AVATAR_SELFIE_FILE = os.path.join(HOME, ".cache/rosark/avatar-selfie.png")
 ELECTRON = shutil.which("electron") or ""
-AISTACK = os.path.join(_SRC_ROOT, "aistack", "aistack")
-if not os.path.exists(AISTACK):
-    AISTACK = shutil.which("aistack") or os.path.join(_SYSTEM_PREFIX, "bin", "aistack")
-TRAY = os.path.join(_SRC_ROOT, "aistack-tray", "aistack-tray")
+ROSARK = os.path.join(_SRC_ROOT, "rosark", "rosark")
+if not os.path.exists(ROSARK):
+    ROSARK = shutil.which("rosark") or os.path.join(_SYSTEM_PREFIX, "bin", "rosark")
+TRAY = os.path.join(_SRC_ROOT, "rosark-tray", "rosark-tray")
 if not os.path.exists(TRAY):
-    TRAY = os.path.join(_SYSTEM_PREFIX, "bin", "aistack-tray")
+    TRAY = os.path.join(_SYSTEM_PREFIX, "bin", "rosark-tray")
 OPENCODE_DB = os.path.join(HOME, ".local/share/opencode/opencode.db")
 LM_CONVERSATIONS = os.path.join(HOME, ".lmstudio/conversations")
 LU_INDEXEDDB_ROOT = os.path.join(
@@ -426,8 +426,8 @@ def present_responsive_dialog(
 # handful of built-in voices and can clone any conditioning audio file placed
 # in the voice folders below, so the picker is built from those.
 POCKET_VOICE_DIRS = (
-    os.path.join(HOME, ".local/share/aistack/voices"),
-    os.path.join(HOME, ".config/aistack/voices"),
+    os.path.join(HOME, ".local/share/rosark/voices"),
+    os.path.join(HOME, ".config/rosark/voices"),
 )
 # Locally Uncensored ships its own Pocket TTS voice library (eve, anna, mary,
 # jane, vera, fantine, javert...). Those are .safetensors voice embeddings in
@@ -541,8 +541,8 @@ TTS_ENGINE_OPTIONS = [
 
 # whisper.cpp model used for the optional voice-input microphone.
 STT_MODEL_CANDIDATES = [
-    os.path.join(HOME, ".local/share/aistack/models/ggml-small.en.bin"),
-    os.path.join(HOME, ".local/share/aistack/models/ggml-base.en.bin"),
+    os.path.join(HOME, ".local/share/rosark/models/ggml-small.en.bin"),
+    os.path.join(HOME, ".local/share/rosark/models/ggml-base.en.bin"),
     os.path.join(HOME, ".local/share/wayvr/whisper/ggml-base-q8_0.bin"),
     "/usr/share/obs/obs-plugins/advanced-scene-switcher/res/speech/ggml-tiny-q8_0.bin",
 ]
@@ -551,7 +551,7 @@ STT_MODEL_CANDIDATES = [
 # several times faster than the full model, which is what makes the meter react
 # while the name is still being spoken rather than seconds afterwards.
 WAKE_STT_MODEL_CANDIDATES = [
-    os.path.join(HOME, ".local/share/aistack/models/ggml-tiny.en.bin"),
+    os.path.join(HOME, ".local/share/rosark/models/ggml-tiny.en.bin"),
     "/usr/share/obs/obs-plugins/advanced-scene-switcher/res/speech/ggml-tiny-q8_0.bin",
 ]
 
@@ -667,7 +667,7 @@ def stt_server(model, timeout=10.0, extra_args=None):
             _STT_SERVERS.pop(key, None)
         port = _free_tcp_port()
         log_path = os.path.join(
-            tempfile.gettempdir(), f"aistack-whisper-{port}.log"
+            tempfile.gettempdir(), f"rosark-whisper-{port}.log"
         )
         try:
             log = open(log_path, "ab", buffering=0)
@@ -721,7 +721,7 @@ def _stt_server_transcribe(port, path, timeout=60):
     """POST a WAV file to a whisper-server /inference endpoint."""
     with open(path, "rb") as handle:
         audio = handle.read()
-    boundary = "----aistack" + uuid.uuid4().hex
+    boundary = "----rosark" + uuid.uuid4().hex
     chunks = []
 
     def add_field(name, value):
@@ -769,7 +769,7 @@ def warm_stt_server(model, extra_args=None):
         return False
     path = None
     try:
-        fd, path = tempfile.mkstemp(prefix="aistack-warm-", suffix=".wav")
+        fd, path = tempfile.mkstemp(prefix="rosark-warm-", suffix=".wav")
         os.close(fd)
         with wave.open(path, "wb") as out:
             out.setnchannels(1)
@@ -2210,7 +2210,7 @@ headerbar.avatar-overlay-header:backdrop {
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 def run_cli(args, timeout=300):
-    return subprocess.run([AISTACK, *args], capture_output=True, text=True, timeout=timeout)
+    return subprocess.run([ROSARK, *args], capture_output=True, text=True, timeout=timeout)
 
 
 def short_error(res):
@@ -3378,7 +3378,7 @@ def reset_state_files():
     except Exception:  # noqa: BLE001
         pass
     try:
-        shutil.rmtree(AISTACK_SESSIONS_DIR, ignore_errors=True)
+        shutil.rmtree(ROSARK_SESSIONS_DIR, ignore_errors=True)
     except OSError:
         pass
     for path in (
@@ -3394,7 +3394,7 @@ def reset_state_files():
             pass
     try:
         shutil.rmtree(
-            os.path.join(HOME, ".cache", "aistack", "mcp-images"),
+            os.path.join(HOME, ".cache", "rosark", "mcp-images"),
             ignore_errors=True,
         )
     except OSError:
@@ -4004,7 +4004,7 @@ def prepare_lmstudio_gpu(cfg=None):
         fields.append({"key": "load.gpuSplitConfig", "value": split})
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".aistack-tmp"
+        tmp = path + ".rosark-tmp"
         with open(tmp, "w") as handle:
             json.dump(data, handle, separators=(",", ":"))
         os.replace(tmp, path)
@@ -5559,7 +5559,7 @@ def preferred_avatar_path(cfg):
     return ""
 
 
-AVATAR_LIBRARY_DIR = os.path.join(HOME, ".local", "share", "aistack", "avatars")
+AVATAR_LIBRARY_DIR = os.path.join(HOME, ".local", "share", "rosark", "avatars")
 AVATAR_SCAN_DIRS = [
     os.path.join(HOME, "OBS-Media", "Avatars"),
     AVATAR_LIBRARY_DIR,
@@ -6966,11 +6966,11 @@ def gpt4all_transcript(chat_id):
     return []
 
 
-def _aistack_session_path(ident):
+def _rosark_session_path(ident):
     safe = re.sub(r"[^A-Za-z0-9_-]+", "_", str(ident or "")).strip("_")
     if not safe:
         return ""
-    return os.path.join(AISTACK_SESSIONS_DIR, safe + ".json")
+    return os.path.join(ROSARK_SESSIONS_DIR, safe + ".json")
 
 
 def normalize_local_session_messages(messages):
@@ -7008,8 +7008,8 @@ def normalize_local_session_messages(messages):
     return clean
 
 
-def load_aistack_session(ident):
-    path = _aistack_session_path(ident)
+def load_rosark_session(ident):
+    path = _rosark_session_path(ident)
     if not path or not os.path.isfile(path):
         return None
     try:
@@ -7025,18 +7025,18 @@ def load_aistack_session(ident):
         or "Untitled session",
         "created": int(data.get("created") or 0),
         "updated": int(data.get("updated") or 0),
-        "source": "aistack",
+        "source": "rosark",
         "messages": normalize_local_session_messages(data.get("messages")),
     }
 
 
-def write_aistack_session(data):
+def write_rosark_session(data):
     ident = str(data.get("id") or "").strip()
-    path = _aistack_session_path(ident)
+    path = _rosark_session_path(ident)
     if not path:
         return False
     try:
-        os.makedirs(AISTACK_SESSIONS_DIR, exist_ok=True)
+        os.makedirs(ROSARK_SESSIONS_DIR, exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2)
@@ -7046,7 +7046,7 @@ def write_aistack_session(data):
         return False
 
 
-def create_aistack_session(title="New chat", messages=None, session_id=None):
+def create_rosark_session(title="New chat", messages=None, session_id=None):
     ident = str(session_id or uuid.uuid4().hex[:12])
     now = int(time.time() * 1000)
     clean = normalize_local_session_messages(messages or [])
@@ -7056,23 +7056,23 @@ def create_aistack_session(title="New chat", messages=None, session_id=None):
         "title": label,
         "created": now,
         "updated": now,
-        "source": "aistack",
+        "source": "rosark",
         "messages": clean,
     }
-    if not write_aistack_session(data):
+    if not write_rosark_session(data):
         return None
     return {
         "id": ident,
         "title": label,
         "updated": now,
-        "source": "aistack",
+        "source": "rosark",
         "model": "",
         "directory": "",
     }
 
 
-def save_aistack_session_messages(session_id, messages, title=None):
-    existing = load_aistack_session(session_id)
+def save_rosark_session_messages(session_id, messages, title=None):
+    existing = load_rosark_session(session_id)
     now = int(time.time() * 1000)
     clean = normalize_local_session_messages(messages)
     name = str(
@@ -7096,27 +7096,27 @@ def save_aistack_session_messages(session_id, messages, title=None):
         "title": name[:200] or "New chat",
         "created": int((existing or {}).get("created") or now),
         "updated": now,
-        "source": "aistack",
+        "source": "rosark",
         "messages": clean,
     }
-    if not write_aistack_session(data):
+    if not write_rosark_session(data):
         return None
     return {
         "id": data["id"],
         "title": data["title"],
         "updated": now,
-        "source": "aistack",
+        "source": "rosark",
         "model": "",
         "directory": "",
     }
 
 
-def collect_aistack_sessions():
+def collect_rosark_sessions():
     groups = {}
-    if not os.path.isdir(AISTACK_SESSIONS_DIR):
+    if not os.path.isdir(ROSARK_SESSIONS_DIR):
         return groups
-    for path in sorted(glob.glob(os.path.join(AISTACK_SESSIONS_DIR, "*.json"))):
-        data = load_aistack_session(os.path.splitext(os.path.basename(path))[0])
+    for path in sorted(glob.glob(os.path.join(ROSARK_SESSIONS_DIR, "*.json"))):
+        data = load_rosark_session(os.path.splitext(os.path.basename(path))[0])
         if data is None:
             continue
         updated = data.get("updated") or 0
@@ -7130,7 +7130,7 @@ def collect_aistack_sessions():
                 "id": data["id"],
                 "title": data["title"],
                 "updated": updated,
-                "source": "aistack",
+                "source": "rosark",
                 "model": "",
                 "directory": "",
                 "count": len(data.get("messages") or []),
@@ -7139,8 +7139,8 @@ def collect_aistack_sessions():
     return groups
 
 
-def aistack_session_transcript(session_id):
-    data = load_aistack_session(session_id)
+def rosark_session_transcript(session_id):
+    data = load_rosark_session(session_id)
     if data is None:
         return []
     messages = []
@@ -7158,7 +7158,7 @@ def aistack_session_transcript(session_id):
 
 def export_session_document(chat, messages):
     return {
-        "format": "aistack-session",
+        "format": "rosark-session",
         "version": 1,
         "exportedAt": int(time.time() * 1000),
         "title": str(chat.get("title") or "Session"),
@@ -7190,7 +7190,7 @@ def import_session_documents(payload, fallback_title="Imported session"):
         ).strip()
         if len(items) > 1 and title == fallback_title:
             title = f"{fallback_title} {index + 1}"
-        chat = create_aistack_session(title=title[:200], messages=messages)
+        chat = create_rosark_session(title=title[:200], messages=messages)
         if chat is not None:
             created.append(chat)
     return created
@@ -7199,7 +7199,7 @@ def import_session_documents(payload, fallback_title="Imported session"):
 def fork_session_to_local(chat, messages, title=None):
     source_title = str(chat.get("title") or "session").strip()
     label = (title or f"Fork of {source_title}")[:200]
-    return create_aistack_session(title=label, messages=messages)
+    return create_rosark_session(title=label, messages=messages)
 
 
 def merge_sessions_to_local(chat_a, messages_a, chat_b, messages_b):
@@ -7207,11 +7207,11 @@ def merge_sessions_to_local(chat_a, messages_a, chat_b, messages_b):
     title_b = str(chat_b.get("title") or "Session B").strip()
     label = f"Merged: {title_a} + {title_b}"[:200]
     combined = list(messages_a or []) + list(messages_b or [])
-    return create_aistack_session(title=label, messages=combined)
+    return create_rosark_session(title=label, messages=combined)
 
 
 SESSION_SOURCES = [
-    ("aistack", "Rosark", collect_aistack_sessions, aistack_session_transcript),
+    ("rosark", "Rosark", collect_rosark_sessions, rosark_session_transcript),
     ("opencode", "OpenCode", collect_opencode, opencode_transcript),
     ("lmstudio", "LM Studio", collect_lmstudio, lmstudio_transcript),
     ("lu", "Locally Uncensored", collect_lu, lu_transcript),
@@ -7250,13 +7250,13 @@ def rename_session(chat, new_title):
     ident = str(chat.get("id") or "")
     if not ident:
         return False, "That session has no id."
-    if source == "aistack":
-        existing = load_aistack_session(ident)
+    if source == "rosark":
+        existing = load_rosark_session(ident)
         if existing is None:
             return False, "Rosark session not found."
         existing["title"] = title
         existing["updated"] = int(time.time() * 1000)
-        if not write_aistack_session(existing):
+        if not write_rosark_session(existing):
             return False, "Could not rename the Rosark session."
         return True, "Session renamed."
     if source == "opencode":
@@ -7338,8 +7338,8 @@ def delete_session(chat):
     ident = str(chat.get("id") or "")
     if not ident:
         return False, "That session has no id."
-    if source == "aistack":
-        path = _aistack_session_path(ident)
+    if source == "rosark":
+        path = _rosark_session_path(ident)
         if not path or not os.path.exists(path):
             return False, "Rosark session file not found."
         try:
@@ -7813,7 +7813,7 @@ _AGENT_BLOCKED_RE = re.compile(
     r"python[0-9.]*\s+-c\s+[^\n]*(?:socket|subprocess|os\.system|pty\.spawn)|"
     # Refuse obvious reads/copies of credential and app-secret files.
     r"(?:cat|less|more|head|tail|grep|rg|awk|sed|cp|tar|zip|jq)\s+[^\n]*"
-    r"(?:\.ssh|\.aws|\.gnupg|keyrings|\.config/aistack|\.config/strata|"
+    r"(?:\.ssh|\.aws|\.gnupg|keyrings|\.config/rosark|\.config/strata|"
     r"\.netrc|\.git-credentials))"
 )
 _AGENT_PROTECTED_DIRS = (
@@ -7840,7 +7840,7 @@ _AGENT_PROTECTED_FILES = (
     ".zlogin",
     ".config/autostart",
     ".config/systemd/user",
-    ".config/aistack",
+    ".config/rosark",
     ".config/strata",
     ".config/gcloud",
     ".config/locally-uncensored",
@@ -8741,7 +8741,7 @@ def native_tools_enabled(backend, cfg=None):
 # shell), HTTP servers use JSON-RPC POST, and results may include text or images.
 _MCP_TOOL_CACHE = {"key": "", "at": 0.0, "tools": [], "errors": []}
 _MCP_CACHE_LOCK = threading.Lock()
-_MCP_IMAGE_DIR = os.path.join(HOME, ".cache/aistack/mcp-images")
+_MCP_IMAGE_DIR = os.path.join(HOME, ".cache/rosark/mcp-images")
 
 
 def mcp_invalidate_cache():
@@ -10364,7 +10364,7 @@ def _agent_sensitive_path(path):
     if not target:
         return False
     for relative in (
-        ".config/aistack",
+        ".config/rosark",
         ".config/strata",
         ".config/gcloud",
         ".ssh",
@@ -10957,7 +10957,7 @@ def _tool_web_fetch(args, cfg):
     content_type = ""
     try:
         request = urllib.request.Request(
-            url, headers={"User-Agent": "AIStack/1.0 (+local assistant)"}
+            url, headers={"User-Agent": "Rosark/1.0 (+local assistant)"}
         )
         opener = urllib.request.build_opener(_PublicRedirectHandler)
         with opener.open(request, timeout=30) as response:
@@ -12616,7 +12616,7 @@ class SessionsPage(Gtk.Box):
         self._on_preview = on_preview
         self._cfg = cfg if isinstance(cfg, dict) else load_config()
         self._source_names = [
-            "aistack",
+            "rosark",
             "opencode",
             "lmstudio",
             "lu",
@@ -12688,8 +12688,8 @@ class SessionsPage(Gtk.Box):
         self.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
 
         self.sources = {
-            "aistack": SessionSource(
-                "Rosark", collect_aistack_sessions, aistack_session_transcript,
+            "rosark": SessionSource(
+                "Rosark", collect_rosark_sessions, rosark_session_transcript,
                 on_continue, on_preview=on_preview, cfg=self._cfg,
                 on_add_folder=self._add_folder,
                 on_remove_folder=self.remove_custom_folder
@@ -12919,7 +12919,7 @@ class SessionsPage(Gtk.Box):
         source = self.sources.get(name)
         if source is None:
             child = self.stack.get_visible_child()
-            source = child if isinstance(child, SessionSource) else self.sources["aistack"]
+            source = child if isinstance(child, SessionSource) else self.sources["rosark"]
         source.refresh()
         return source.select_first()
 
@@ -12959,16 +12959,16 @@ class SessionsPage(Gtk.Box):
         return False
 
     def _new_session(self):
-        chat = create_aistack_session("New chat", [])
+        chat = create_rosark_session("New chat", [])
         if chat is None:
             self._notice(
                 "New session failed",
                 "Could not create the local session file in "
-                + AISTACK_SESSIONS_DIR,
+                + ROSARK_SESSIONS_DIR,
             )
             return
-        self._switch_source("aistack")
-        self._select_session_row("aistack", chat["id"])
+        self._switch_source("rosark")
+        self._select_session_row("rosark", chat["id"])
         if self._on_continue:
             self._on_continue(chat, [])
 
@@ -13005,8 +13005,8 @@ class SessionsPage(Gtk.Box):
                     "No sessions with a messages list were found in that file.",
                 )
                 return
-            self._switch_source("aistack")
-            self._select_session_row("aistack", created[0]["id"])
+            self._switch_source("rosark")
+            self._select_session_row("rosark", created[0]["id"])
 
         dialog.open(self.get_root(), None, done)
 
@@ -13058,8 +13058,8 @@ class SessionsPage(Gtk.Box):
         if forked is None:
             self._notice("Fork failed", "Could not save the forked session.")
             return
-        self._switch_source("aistack")
-        self._select_session_row("aistack", forked["id"])
+        self._switch_source("rosark")
+        self._select_session_row("rosark", forked["id"])
 
     def _all_session_candidates(self, exclude_source, exclude_id):
         candidates = []
@@ -13138,8 +13138,8 @@ class SessionsPage(Gtk.Box):
             if merged is None:
                 self._notice("Merge failed", "Could not save the merged session.")
                 return
-            self._switch_source("aistack")
-            self._select_session_row("aistack", merged["id"])
+            self._switch_source("rosark")
+            self._select_session_row("rosark", merged["id"])
 
         present_responsive_dialog(
             self.get_root(),
@@ -13274,7 +13274,7 @@ class ColorWheel(Gtk.DrawingArea):
 
 
 def _screen_pick_pixbuf(x, y, width, height):
-    fd, path = tempfile.mkstemp(prefix="aistack-pick-", suffix=".png")
+    fd, path = tempfile.mkstemp(prefix="rosark-pick-", suffix=".png")
     os.close(fd)
     try:
         args = ["import", "-window", "root", "-silent"]
@@ -14338,7 +14338,7 @@ class VrmPreviewStream:
             return
         if not os.path.exists(os.path.join(AVATAR_VIEWER, "viewer.html")):
             return
-        self._sock_dir = tempfile.mkdtemp(prefix="aistack-preview-")
+        self._sock_dir = tempfile.mkdtemp(prefix="rosark-preview-")
         sock_path = os.path.join(self._sock_dir, "frames.sock")
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -14757,13 +14757,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._progress_total_tokens = 0
         self._progress_context_max = 0
         self._progress_max_tokens = 1024
-        theme_env = os.environ.get("AISTACK_GTK_THEME")
+        theme_env = os.environ.get("ROSARK_GTK_THEME")
         if theme_env in ("light", "dark", "custom", "system"):
             self.cfg["theme"] = theme_env
-        accent_env = os.environ.get("AISTACK_GTK_ACCENT")
+        accent_env = os.environ.get("ROSARK_GTK_ACCENT")
         if accent_env in ACCENT_COLORS:
             self.cfg["accent"] = accent_env
-        avatar_env = os.environ.get("AISTACK_GTK_AVATAR")
+        avatar_env = os.environ.get("ROSARK_GTK_AVATAR")
         if avatar_env in ("off", "chat", "desktop"):
             self.cfg["avatar_mode"] = avatar_env
         self._window_minimized_cache = False
@@ -14799,7 +14799,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._mic_source = GLib.timeout_add(100, self._mic_publish_tick)
         GLib.idle_add(lambda: (self._apply_avatar(), False)[1])
 
-        page = os.environ.get("AISTACK_GTK_PAGE")
+        page = os.environ.get("ROSARK_GTK_PAGE")
         if page == "stack":
             page = "settings"
         show_sessions = page == "sessions"
@@ -14812,13 +14812,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._on_page_changed()
         if show_sessions:
             self._set_sessions_panel_visible(True)
-        cont = os.environ.get("AISTACK_GTK_CONTINUE")
+        cont = os.environ.get("ROSARK_GTK_CONTINUE")
         if cont in ("opencode", "lmstudio", "hermes"):
             GLib.timeout_add(
                 1600,
                 lambda: (self.sessions_page.continue_first(cont), False)[1],
             )
-        hook = os.environ.get("AISTACK_GTK_OPEN")
+        hook = os.environ.get("ROSARK_GTK_OPEN")
         handlers = {
             "models": self.show_models,
             "about": self.show_about,
@@ -14831,7 +14831,7 @@ class MainWindow(Adw.ApplicationWindow):
         if hook in handlers:
             GLib.timeout_add(900, lambda: (handlers[hook](), False)[1])
 
-        toggle = os.environ.get("AISTACK_GTK_TOGGLE")
+        toggle = os.environ.get("ROSARK_GTK_TOGGLE")
         if toggle == "tray":
             GLib.timeout_add(1200, lambda: (self.tray_switch.set_active(not self.tray_switch.get_active()), False)[1])
         elif toggle == "autostart":
@@ -20105,7 +20105,7 @@ class MainWindow(Adw.ApplicationWindow):
                     pico = tts_engine_binary("pico2wave")
                     if not pico:
                         raise RuntimeError("pico2wave is not installed")
-                    fd, temp_path = tempfile.mkstemp(prefix="aistack-tts-", suffix=".wav")
+                    fd, temp_path = tempfile.mkstemp(prefix="rosark-tts-", suffix=".wav")
                     os.close(fd)
                     proc = subprocess.Popen(
                         [pico, "-w", temp_path, "-l", pico_language_for_voice(voice), clean],
@@ -20142,7 +20142,7 @@ class MainWindow(Adw.ApplicationWindow):
                     pocket = pocket_tts_binary()
                     if not pocket:
                         raise RuntimeError("Kyutai Pocket TTS is not installed")
-                    fd, temp_path = tempfile.mkstemp(prefix="aistack-tts-", suffix=".wav")
+                    fd, temp_path = tempfile.mkstemp(prefix="rosark-tts-", suffix=".wav")
                     os.close(fd)
                     if label is not None:
                         GLib.idle_add(
@@ -20948,7 +20948,7 @@ class MainWindow(Adw.ApplicationWindow):
                 path = None
                 try:
                     fd, path = tempfile.mkstemp(
-                        prefix="aistack-stt-", suffix=".wav"
+                        prefix="rosark-stt-", suffix=".wav"
                     )
                     os.close(fd)
                     write_wav(path, audio)
@@ -20985,7 +20985,7 @@ class MainWindow(Adw.ApplicationWindow):
                 detected = False
                 try:
                     fd, path = tempfile.mkstemp(
-                        prefix="aistack-wake-", suffix=".wav"
+                        prefix="rosark-wake-", suffix=".wav"
                     )
                     os.close(fd)
                     write_wav(path, audio)
@@ -21858,7 +21858,7 @@ class MainWindow(Adw.ApplicationWindow):
         # (this file) and the desktop chat box identical: any future
         # icon/layout/state change here must also be applied to
         # vrm-viewer/viewer.html, style.css and viewer.js.
-        self.build_mode_btn.set_icon_name("aistack-build-symbolic")
+        self.build_mode_btn.set_icon_name("rosark-build-symbolic")
         self.build_mode_btn.set_tooltip_text("Build mode")
         self.build_mode_btn.add_css_class("build-mode-button")
         self.build_mode_btn.set_valign(Gtk.Align.CENTER)
@@ -26109,7 +26109,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _open_avatar_stream_socket(self, owner=None):
         """Create the Unix socket used for avatar frames and timed triggers."""
         self._stop_avatar_stream()
-        sock_dir = tempfile.mkdtemp(prefix="aistack-avatar-")
+        sock_dir = tempfile.mkdtemp(prefix="rosark-avatar-")
         sock_path = os.path.join(sock_dir, "frames.sock")
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
@@ -30937,10 +30937,10 @@ class MainWindow(Adw.ApplicationWindow):
                     self._guard = False
             if enabled:
                 button.add_css_class("build-mode-active")
-                button.set_icon_name("aistack-conversation-symbolic")
+                button.set_icon_name("rosark-conversation-symbolic")
             else:
                 button.remove_css_class("build-mode-active")
-                button.set_icon_name("aistack-build-symbolic")
+                button.set_icon_name("rosark-build-symbolic")
             button.set_tooltip_text(
                 "Chat mode — click to disable build mode and return to regular chat"
                 if enabled
@@ -32084,7 +32084,7 @@ class MainWindow(Adw.ApplicationWindow):
                 or message.get("images")
             )
         ]
-        save_aistack_session_messages(session_id, messages)
+        save_rosark_session_messages(session_id, messages)
 
     def _sync_shared_chat(self, initial=False):
         if not hasattr(self, "chat_box"):
@@ -33801,7 +33801,7 @@ class MainWindow(Adw.ApplicationWindow):
                 clipped = text[-budget:] if len(text) > budget else text
                 self.history.append({"role": role, "content": clipped})
                 budget -= len(clipped)
-        if str(chat.get("source") or "") == "aistack":
+        if str(chat.get("source") or "") == "rosark":
             self._current_local_session_id = str(chat.get("id") or "")
         else:
             self._current_local_session_id = ""
@@ -34073,7 +34073,7 @@ class MainWindow(Adw.ApplicationWindow):
 
                 self._run_async(strata_work, strata_done)
                 return
-            status.set_text(f"Running: aistack {' '.join(args)}…")
+            status.set_text(f"Running: rosark {' '.join(args)}…")
 
             def work():
                 if args and args[0] == "load":
@@ -34399,8 +34399,8 @@ def _cli_source_key(value):
         "hermes": "hermes",
         "strata": "strata",
         "gpt4all": "gpt4all",
-        "aistack": "aistack",
-        "ai stack": "aistack",
+        "rosark": "rosark",
+        "rosark": "rosark",
     }.get(raw, raw)
 
 
@@ -34460,7 +34460,7 @@ def _cli_session_transcript(source, ident):
 
 
 def _cli_session_new(title=""):
-    chat = create_aistack_session(str(title or "").strip() or "New chat", [])
+    chat = create_rosark_session(str(title or "").strip() or "New chat", [])
     if chat is None:
         return {"ok": False, "error": "Could not create the local session file."}
     return {"ok": True, "session": chat}
@@ -34559,7 +34559,7 @@ def _cli_session_copy(source, ident):
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"Could not read session: {exc}"}
     title = f"Continued from {label} · {chat.get('title') or chat.get('id') or 'session'}"[:200]
-    created = create_aistack_session(title=title, messages=messages)
+    created = create_rosark_session(title=title, messages=messages)
     if created is None:
         return {"ok": False, "error": "Could not create the local session file."}
     return {"ok": True, "source": key, "session": created}
@@ -35044,7 +35044,7 @@ def cli_ask(prompt, task, model="", backend="", session_id="", session_title="")
         if not base or not ext_model:
             print(
                 "External API not configured. Set the base URL and model with "
-                "`aistack api`.",
+                "`rosark api`.",
                 file=sys.stderr,
             )
             return 1
@@ -35079,22 +35079,22 @@ def cli_ask(prompt, task, model="", backend="", session_id="", session_title="")
     if session_id:
         wanted_session = str(session_id or "").strip()
         if wanted_session.lower() == "new":
-            created = create_aistack_session(
+            created = create_rosark_session(
                 session_title or "New chat", []
             )
             if created is None:
                 print("could not create session", file=sys.stderr)
                 return 1
             wanted_session = created["id"]
-        session = load_aistack_session(wanted_session)
+        session = load_rosark_session(wanted_session)
         if session is None:
-            created = create_aistack_session(
+            created = create_rosark_session(
                 session_title or "New chat", [], session_id=wanted_session
             )
             if created is None:
                 print("could not create session", file=sys.stderr)
                 return 1
-            session = load_aistack_session(created["id"])
+            session = load_rosark_session(created["id"])
         session_sid = str((session or {}).get("id") or wanted_session)
         for item in (session or {}).get("messages") or []:
             role = str(item.get("role") or "").strip().lower()
@@ -35168,7 +35168,7 @@ def cli_ask(prompt, task, model="", backend="", session_id="", session_title="")
         if not out:
             sys.stdout.write("\n")
         if session_sid:
-            existing = load_aistack_session(session_sid) or {
+            existing = load_rosark_session(session_sid) or {
                 "id": session_sid,
                 "title": session_title or "New chat",
                 "messages": [],
@@ -35180,7 +35180,7 @@ def cli_ask(prompt, task, model="", backend="", session_id="", session_title="")
                 updated_messages.append(
                     {"role": "assistant", "content": final_text, "ts": now + 1}
                 )
-            saved = save_aistack_session_messages(
+            saved = save_rosark_session_messages(
                 session_sid,
                 updated_messages,
                 title=session_title if session_title else None,
@@ -35299,7 +35299,7 @@ def main():
         idx = args.index("--session-transcript")
         rest = args[idx + 1 :]
         result = _cli_session_transcript(
-            rest[0] if len(rest) > 0 else "aistack",
+            rest[0] if len(rest) > 0 else "rosark",
             rest[1] if len(rest) > 1 else "",
         )
         print(json.dumps(result, indent=2))
@@ -35328,7 +35328,7 @@ def main():
         idx = args.index("--session-export")
         rest = args[idx + 1 :]
         result = _cli_session_export(
-            rest[0] if len(rest) > 0 else "aistack",
+            rest[0] if len(rest) > 0 else "rosark",
             rest[1] if len(rest) > 1 else "",
             rest[2] if len(rest) > 2 else "",
         )
@@ -35340,7 +35340,7 @@ def main():
         idx = args.index("--session-fork")
         rest = args[idx + 1 :]
         result = _cli_session_fork(
-            rest[0] if len(rest) > 0 else "aistack",
+            rest[0] if len(rest) > 0 else "rosark",
             rest[1] if len(rest) > 1 else "",
             rest[2] if len(rest) > 2 else "",
         )
@@ -35352,9 +35352,9 @@ def main():
         idx = args.index("--session-merge")
         rest = args[idx + 1 :]
         result = _cli_session_merge(
-            rest[0] if len(rest) > 0 else "aistack",
+            rest[0] if len(rest) > 0 else "rosark",
             rest[1] if len(rest) > 1 else "",
-            rest[2] if len(rest) > 2 else "aistack",
+            rest[2] if len(rest) > 2 else "rosark",
             rest[3] if len(rest) > 3 else "",
         )
         print(json.dumps(result, indent=2))
@@ -35365,7 +35365,7 @@ def main():
         idx = args.index("--session-rename")
         rest = args[idx + 1 :]
         result = _cli_session_rename(
-            rest[0] if len(rest) > 0 else "aistack",
+            rest[0] if len(rest) > 0 else "rosark",
             rest[1] if len(rest) > 1 else "",
             rest[2] if len(rest) > 2 else "",
         )
@@ -35377,7 +35377,7 @@ def main():
         idx = args.index("--session-copy")
         rest = args[idx + 1 :]
         result = _cli_session_copy(
-            rest[0] if len(rest) > 0 else "aistack",
+            rest[0] if len(rest) > 0 else "rosark",
             rest[1] if len(rest) > 1 else "",
         )
         print(json.dumps(result, indent=2))
@@ -35423,7 +35423,7 @@ def main():
         session = _flag_value(args, "--session", "")
         title = _flag_value(args, "--title", "")
         if not prompt:
-            print("usage: aistack-gtk --ask \"prompt\" [--task code|quick|reasoning|general|vision] [--model NAME] [--backend lmstudio|hermes|lu|strata|gpt4all|api] [--session ID|new] [--title TITLE]", file=sys.stderr)
+            print("usage: rosark-gtk --ask \"prompt\" [--task code|quick|reasoning|general|vision] [--model NAME] [--backend lmstudio|hermes|lu|strata|gpt4all|api] [--session ID|new] [--title TITLE]", file=sys.stderr)
             return 2
         return cli_ask(
             prompt,

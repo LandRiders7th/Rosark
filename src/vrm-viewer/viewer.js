@@ -1023,7 +1023,7 @@ function cancelCameraMotion() {
   cameraTween = null;
 }
 
-const VIEW_KEY = "aistack-avatar-view";
+const VIEW_KEY = "rosark-avatar-view";
 try {
   const saved = JSON.parse(localStorage.getItem(VIEW_KEY) || "null");
   if (saved) {
@@ -4309,8 +4309,8 @@ let chatTokensUsed = 0;
 let chatResizeState = null;
 let chatHoldTimer = null;
 let chatExpanded = false;
-const CHAT_HEIGHT_KEY = "aistack-chatbox-height";
-const CHAT_HIDDEN_KEY = "aistack-chatbox-hidden";
+const CHAT_HEIGHT_KEY = "rosark-chatbox-height";
+const CHAT_HIDDEN_KEY = "rosark-chatbox-hidden";
 
 function updateChatTokenDisplay() {
   if (!chattokens) return;

@@ -2,9 +2,9 @@
 Type=Application
 Name=Rosark (terminal)
 Comment=Terminal companion for Rosark
-Exec=aistack menu
+Exec=rosark menu
 Icon=utilities-terminal
 Terminal=true
 Categories=Development;Utility;
-Keywords=ai;llm;aistack;opencode;lmstudio;hermes;locally-uncensored;strata;gpt4all;mcp;cli;
+Keywords=ai;llm;rosark;opencode;lmstudio;hermes;locally-uncensored;strata;gpt4all;mcp;cli;
 Hidden=true

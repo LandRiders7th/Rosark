@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# aistack — terminal companion for Rosark.
+# rosark — terminal companion for Rosark.
 # Mirrors the GTK version's usable sections (status, models, chat, sessions,
 # MCP tools, endpoints/API profiles, preferences, tuning, services, logs,
 # diagnostics and factory reset) without exposing GUI-only visual features
 # (VRM avatar/voice, themes, frame layers, Spout2).
 #
-#   aistack status              unified status of all supported backends
-#   aistack models              loaded/available models, endpoints, API profiles
-#   aistack ask|chat            headless / interactive CLI chat
-#   aistack sessions ...        list/continue/new/import/export/fork/merge/rename
-#   aistack mcp ...             list/add/enable/disable/remove/detect/tools
-#   aistack endpoints ...       show/edit local endpoints and tokens
-#   aistack api ...             manage API source, profiles and model discovery
-#   aistack prefs ...           CLI-usable chat/model preferences
-#   aistack tuning ...          model tuning view/recommend/apply
-#   aistack services ...        start/stop/restart/open/close apps & services
-#   aistack logs / doctor       logs, health and diagnostics
-#   aistack reset               factory reset with confirmation
-#   aistack menu                sectioned whiptail menu matching the GTK app
+#   rosark status              unified status of all supported backends
+#   rosark models              loaded/available models, endpoints, API profiles
+#   rosark ask|chat            headless / interactive CLI chat
+#   rosark sessions ...        list/continue/new/import/export/fork/merge/rename
+#   rosark mcp ...             list/add/enable/disable/remove/detect/tools
+#   rosark endpoints ...       show/edit local endpoints and tokens
+#   rosark api ...             manage API source, profiles and model discovery
+#   rosark prefs ...           CLI-usable chat/model preferences
+#   rosark tuning ...          model tuning view/recommend/apply
+#   rosark services ...        start/stop/restart/open/close apps & services
+#   rosark logs / doctor       logs, health and diagnostics
+#   rosark reset               factory reset with confirmation
+#   rosark menu                sectioned whiptail menu matching the GTK app
 #
 set -uo pipefail
 
@@ -33,19 +33,19 @@ HERMES_HOST="${HERMES_HOST:-127.0.0.1}"
 HERMES_PORT="${HERMES_PORT:-18434}"
 HERMES_PROFILE="${HERMES_PROFILE:-default}"
 HERMES_KEY_FILE="${HERMES_KEY_FILE:-$HOME/.hermes/runtimes/llamacpp/.api_key}"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/aistack"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rosark"
 LM_MODELS_CACHE="$STATE_DIR/lmstudio-models.json"
 OPENCODE_LOG="$HOME/.local/share/opencode/log/opencode.log"
-CONFIG_DIR="$HOME/.config/aistack"
+CONFIG_DIR="$HOME/.config/rosark"
 CONFIG_FILE="$CONFIG_DIR/config.json"
-AUTOSTART_FILE="$HOME/.config/autostart/aistack.desktop"
-TRAY_BIN="$_REPO_DIR/aistack-tray/aistack-tray"
-[[ -x "$TRAY_BIN" ]] || TRAY_BIN="$_SYSTEM_PREFIX/bin/aistack-tray"
+AUTOSTART_FILE="$HOME/.config/autostart/rosark.desktop"
+TRAY_BIN="$_REPO_DIR/rosark-tray/rosark-tray"
+[[ -x "$TRAY_BIN" ]] || TRAY_BIN="$_SYSTEM_PREFIX/bin/rosark-tray"
 mkdir -p "$STATE_DIR" "$CONFIG_DIR" 2>/dev/null
 [[ -f "$CONFIG_FILE" ]] || printf '%s\n' '{"minimize_to_tray":true,"autostart":false,"default_task":"auto","temperature":0.7,"max_tokens":8192}' >"$CONFIG_FILE"
 
 ALL=(opencode lmstudio hermes)
-GUI_APPS=(aistack opencode lmstudio hermes)
+GUI_APPS=(rosark opencode lmstudio hermes)
 
 # ── colors ────────────────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -64,8 +64,8 @@ err()  { printf '%s✗%s %s\n' "$RED" "$R" "$*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 gtk_bin() {
-  local gtk="${AISTACK_GTK:-$_REPO_DIR/aistack-gtk/aistack-gtk}"
-  [[ -x "$gtk" ]] || gtk="$_SYSTEM_PREFIX/bin/aistack-gtk"
+  local gtk="${ROSARK_GTK:-$_REPO_DIR/rosark-gtk/rosark-gtk}"
+  [[ -x "$gtk" ]] || gtk="$_SYSTEM_PREFIX/bin/rosark-gtk"
   [[ -x "$gtk" ]] || return 1
   printf '%s' "$gtk"
 }
@@ -221,7 +221,7 @@ hermes_up() { [[ -n "$(hermes_pid)" ]]; }
 
 gui_running() {
   case "$1" in
-    aistack)  pgrep -f '[a]istack-gtk' >/dev/null 2>&1 ;;
+    rosark)  pgrep -f '[a]istack-gtk' >/dev/null 2>&1 ;;
     opencode) pgrep -f 'opencode-desktop/app\.asar' >/dev/null 2>&1 ;;
     lmstudio) pgrep -x lm-studio >/dev/null 2>&1 ;;
     hermes)   pgrep -f 'hermes-agent-desktop/app\.asar' >/dev/null 2>&1 ;;
@@ -319,7 +319,7 @@ print_status() {
     gp_json="[]"
   fi
 
-  printf '\n %sAI STACK%s  %s%s%s\n' "$B" "$R" "$D" "$now" "$R"
+  printf '\n %sROSARK%s  %s%s%s\n' "$B" "$R" "$D" "$now" "$R"
   printf ' %s\n' "──────────────────────────────────────────────────────────────────────────────────────────────"
   printf ' %s%-19s %-6s %-9s %-36s %s%s\n' "$B" "COMPONENT" "GUI" "SERVICE" "ENDPOINT" "MODEL" "$R"
 
@@ -440,7 +440,7 @@ targets() {
 norm_gui() {
   case "${1,,}" in
     all) printf 'all' ;;
-    aistack|stack|manager|gui) printf 'aistack' ;;
+    rosark|stack|manager|gui) printf 'rosark' ;;
     opencode|oc|code) printf 'opencode' ;;
     lmstudio|lm-studio|lm|lms) printf 'lmstudio' ;;
     hermes|her) printf 'hermes' ;;
@@ -513,7 +513,7 @@ restart_one() { stop_one "$1"; start_one "$1"; }
 ui_one() {
   if gui_running "$1"; then ok "$1 app already open"; return 0; fi
   case "$1" in
-    aistack)
+    rosark)
       local gtk; gtk=$(gtk_bin) || { err "Rosark GUI not found"; return 1; }
       info "Opening Rosark…"; setsid nohup "$gtk" >/dev/null 2>&1 & ;;
     opencode) info "Opening OpenCode…"; setsid nohup opencode-desktop >/dev/null 2>&1 & ;;
@@ -527,7 +527,7 @@ ui_one() {
 
 close_one() {
   case "$1" in
-    aistack)  pkill -f '[a]istack-gtk' >/dev/null 2>&1 ;;
+    rosark)  pkill -f '[a]istack-gtk' >/dev/null 2>&1 ;;
     opencode) pkill -f 'opencode-desktop/app\.asar' >/dev/null 2>&1 ;;
     lmstudio)
       pkill -f '[l]m-studio --run-as-service' >/dev/null 2>&1 || true
@@ -698,7 +698,7 @@ cmd_models() {
   printf '\n%sLM Studio — loaded%s\n' "$B" "$R"
   if ! have lms; then warn "lms not found";
   elif lm_service_running; then timeout 8 lms ps 2>&1 | sed '/^$/d';
-  else info "LM Studio is not running — start it with: aistack start lmstudio"; fi
+  else info "LM Studio is not running — start it with: rosark start lmstudio"; fi
   printf '\n%sLM Studio — available GGUF models%s\n' "$B" "$R"
   if have lms && lm_service_running; then
     timeout 30 lms ls 2>&1 | sed '/^$/d'
@@ -747,7 +747,7 @@ cmd_models() {
 }
 
 cmd_load() {
-  [[ $# -ge 1 ]] || { err "usage: aistack load <model-key> [extra lms load flags]"; return 2; }
+  [[ $# -ge 1 ]] || { err "usage: rosark load <model-key> [extra lms load flags]"; return 2; }
   local key="$1"; shift
   info "Loading LM Studio model: $key"
   # lms only honours load flags placed before the model key.
@@ -764,7 +764,7 @@ cmd_logs() {
               info "log: $f"
               if [[ "$follow" == "-f" ]]; then tail -f "$f"; else tail -n 80 "$f"; fi ;;
     hermes)   if [[ "$follow" == "-f" ]]; then hermes logs gateway -f; else hermes logs gateway -n 80; fi ;;
-    *) err "usage: aistack logs <opencode|lmstudio|hermes> [-f]"; return 2 ;;
+    *) err "usage: rosark logs <opencode|lmstudio|hermes> [-f]"; return 2 ;;
   esac
 }
 
@@ -778,7 +778,7 @@ cmd_doctor() {
   if [[ -n "$gtk_path" ]]; then
     ok "Rosark GUI found: $gtk_path"
   else
-    warn "Rosark GUI not found (expected under src/aistack-gtk or ~/.local/bin)"
+    warn "Rosark GUI not found (expected under src/rosark-gtk or ~/.local/bin)"
   fi
   [[ -x "$TRAY_BIN" ]] && ok "Tray helper found: $TRAY_BIN" || warn "Tray helper not found: $TRAY_BIN"
 
@@ -868,14 +868,14 @@ cmd_config() {
   case "${1:-get}" in
     get) jq -r --arg k "${2:-}" 'if $k=="" then . else .[$k] end' "$CONFIG_FILE" ;;
     set)
-      [[ $# -ge 3 ]] || { err "usage: aistack config set <key> <json-value>"; return 2; }
+      [[ $# -ge 3 ]] || { err "usage: rosark config set <key> <json-value>"; return 2; }
       local tmp; tmp=$(mktemp)
       if jq --arg k "$2" --argjson v "$3" '.[$k]=$v' "$CONFIG_FILE" >"$tmp"; then
         mv "$tmp" "$CONFIG_FILE"; ok "$2 = $3"
       else
         rm -f "$tmp"; err "invalid JSON value: $3"; return 1
       fi ;;
-    *) err "usage: aistack config get [key] | set <key> <json-value>"; return 2 ;;
+    *) err "usage: rosark config get [key] | set <key> <json-value>"; return 2 ;;
   esac
 }
 
@@ -900,7 +900,7 @@ EOF
       ok "autostart disabled" ;;
     status)
       [[ -f "$AUTOSTART_FILE" ]] && printf 'on\n' || printf 'off\n' ;;
-    *) err "usage: aistack autostart on|off|status"; return 2 ;;
+    *) err "usage: rosark autostart on|off|status"; return 2 ;;
   esac
 }
 
@@ -917,14 +917,14 @@ cmd_tray() {
       ok "tray stopped" ;;
     status)
       pgrep -f "$TRAY_BIN" >/dev/null 2>&1 && printf 'running\n' || printf 'stopped\n' ;;
-    *) err "usage: aistack tray start|stop|status"; return 2 ;;
+    *) err "usage: rosark tray start|stop|status"; return 2 ;;
   esac
 }
 
 # ── additional GUI-aligned commands ───────────────────────────────────────
 cmd_ask() {
   [[ $# -ge 1 && -n "${1:-}" ]] || {
-    err 'usage: aistack ask "<prompt>" [--task auto|general|code|quick|reasoning|vision] [--model NAME] [--backend lmstudio|hermes|lu|strata|gpt4all|api] [--session ID|new] [--title TITLE]'
+    err 'usage: rosark ask "<prompt>" [--task auto|general|code|quick|reasoning|vision] [--model NAME] [--backend lmstudio|hermes|lu|strata|gpt4all|api] [--session ID|new] [--title TITLE]'
     return 2
   }
   local gtk
@@ -950,7 +950,7 @@ cmd_chat() {
       --backend) backend="${2:-}"; shift 2 ;;
       --session) target="${2:-}"; shift 2 ;;
       -h|--help)
-        say 'usage: aistack chat [new|latest|<session-id>] [--title T] [--task T] [--model NAME] [--backend NAME]'
+        say 'usage: rosark chat [new|latest|<session-id>] [--title T] [--task T] [--model NAME] [--backend NAME]'
         return 0 ;;
       -*) err "unknown option: $1"; return 2 ;;
       *) target="$1"; shift ;;
@@ -962,7 +962,7 @@ cmd_chat() {
     response=$("$gtk" --session-new "${title:-New chat}")
     session_id=$(printf '%s' "$response" | jq -r '.session.id // empty' 2>/dev/null)
   elif [[ "$target" == "latest" || "$target" == "last" ]]; then
-    response=$("$gtk" --sessions-json aistack)
+    response=$("$gtk" --sessions-json rosark)
     session_id=$(printf '%s' "$response" | jq -r '.sessions[0].id // empty' 2>/dev/null)
     if [[ -z "$session_id" ]]; then
       info "No saved Rosark session yet — starting a new one."
@@ -974,7 +974,7 @@ cmd_chat() {
   fi
   [[ -n "$session_id" ]] || { err "Could not start CLI chat session"; return 1; }
   local title_now
-  title_now=$("$gtk" --sessions-json aistack 2>/dev/null | jq -r --arg id "$session_id" '.sessions[]? | select(.id == $id) | .title' | head -1)
+  title_now=$("$gtk" --sessions-json rosark 2>/dev/null | jq -r --arg id "$session_id" '.sessions[]? | select(.id == $id) | .title' | head -1)
   printf '\n%sRosark CLI Chat%s · %s %s(%s)%s\n' "$B" "$R" "${title_now:-New chat}" "$D" "$session_id" "$R"
   printf '%sType /exit or /quit to leave. Messages are saved to the session.%s\n\n' "$D" "$R"
   local line args
@@ -1010,12 +1010,12 @@ cmd_sessions() {
   fi
   case "$action" in
     list|ls)
-      local source="aistack" json=0 arg
+      local source="rosark" json=0 arg
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --json) json=1; shift ;;
           --all) source=""; shift ;;
-          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          --source|-s) source="${2:-rosark}"; shift 2 ;;
           *) source="$1"; shift ;;
         esac
       done
@@ -1054,15 +1054,15 @@ cmd_sessions() {
       (( found )) || say "  No saved sessions."
       printf '\n' ;;
     show)
-      local source="aistack" id="" json=0
+      local source="rosark" id="" json=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --json) json=1; shift ;;
-          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          --source|-s) source="${2:-rosark}"; shift 2 ;;
           *) id="$1"; shift ;;
         esac
       done
-      [[ -n "$id" ]] || { err "usage: aistack sessions show [--source SRC] <id|title> [--json]"; return 2; }
+      [[ -n "$id" ]] || { err "usage: rosark sessions show [--source SRC] <id|title> [--json]"; return 2; }
       local response
       response=$("$gtk" --session-transcript "$source" "$id") || {
         err "$(printf '%s' "$response" | jq -r '.error // "Session not found."' 2>/dev/null)"
@@ -1101,7 +1101,7 @@ cmd_sessions() {
           *) if [[ -z "$path" ]]; then path="$1"; else fallback="$1"; fi; shift ;;
         esac
       done
-      [[ -n "$path" ]] || { err "usage: aistack sessions import <file.json> [fallback-title] [--json]"; return 2; }
+      [[ -n "$path" ]] || { err "usage: rosark sessions import <file.json> [fallback-title] [--json]"; return 2; }
       local response
       response=$("$gtk" --session-import "$path" "$fallback") || {
         err "$(printf '%s' "$response" | jq -r '.error // "Import failed"' 2>/dev/null)"
@@ -1113,15 +1113,15 @@ cmd_sessions() {
         printf '%s' "$response" | jq -r '.sessions[] | "Imported " + (.id // "?") + " · " + (.title // "session")'
       fi ;;
     export)
-      local source="aistack" id="" path="" json=0
+      local source="rosark" id="" path="" json=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --json) json=1; shift ;;
-          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          --source|-s) source="${2:-rosark}"; shift 2 ;;
           *) if [[ -z "$id" ]]; then id="$1"; else path="$1"; fi; shift ;;
         esac
       done
-      [[ -n "$id" ]] || { err "usage: aistack sessions export [--source SRC] <id|title> [output.json]"; return 2; }
+      [[ -n "$id" ]] || { err "usage: rosark sessions export [--source SRC] <id|title> [output.json]"; return 2; }
       if [[ -z "$path" ]]; then
         local title
         title=$("$gtk" --session-transcript "$source" "$id" 2>/dev/null | jq -r '.title // "session"' 2>/dev/null)
@@ -1139,15 +1139,15 @@ cmd_sessions() {
         ok "Exported $(printf '%s' "$response" | jq -r '.title // "session"') → $(printf '%s' "$response" | jq -r '.path // ""')"
       fi ;;
     fork)
-      local source="aistack" id="" title="" json=0
+      local source="rosark" id="" title="" json=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --json) json=1; shift ;;
-          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          --source|-s) source="${2:-rosark}"; shift 2 ;;
           *) if [[ -z "$id" ]]; then id="$1"; else title="$1"; fi; shift ;;
         esac
       done
-      [[ -n "$id" ]] || { err "usage: aistack sessions fork [--source SRC] <id|title> [new-title]"; return 2; }
+      [[ -n "$id" ]] || { err "usage: rosark sessions fork [--source SRC] <id|title> [new-title]"; return 2; }
       local response
       response=$("$gtk" --session-fork "$source" "$id" "$title") || {
         err "$(printf '%s' "$response" | jq -r '.error // "Fork failed"' 2>/dev/null)"
@@ -1157,17 +1157,17 @@ cmd_sessions() {
         ok "Forked session → $(printf '%s' "$response" | jq -r '.session.id // "?"') · $(printf '%s' "$response" | jq -r '.session.title // "Fork"')"
       fi ;;
     merge)
-      local source_a="aistack" source_b="aistack" id_a="" id_b="" json=0
+      local source_a="rosark" source_b="rosark" id_a="" id_b="" json=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --json) json=1; shift ;;
-          --source|-s) source_a="${2:-aistack}"; source_b="${2:-aistack}"; shift 2 ;;
-          --source-a) source_a="${2:-aistack}"; shift 2 ;;
-          --source-b) source_b="${2:-aistack}"; shift 2 ;;
+          --source|-s) source_a="${2:-rosark}"; source_b="${2:-rosark}"; shift 2 ;;
+          --source-a) source_a="${2:-rosark}"; shift 2 ;;
+          --source-b) source_b="${2:-rosark}"; shift 2 ;;
           *) if [[ -z "$id_a" ]]; then id_a="$1"; elif [[ -z "$id_b" ]]; then id_b="$1"; fi; shift ;;
         esac
       done
-      [[ -n "$id_a" && -n "$id_b" ]] || { err "usage: aistack sessions merge [--source-a SRC] [--source-b SRC] <id-a> <id-b>"; return 2; }
+      [[ -n "$id_a" && -n "$id_b" ]] || { err "usage: rosark sessions merge [--source-a SRC] [--source-b SRC] <id-a> <id-b>"; return 2; }
       local response
       response=$("$gtk" --session-merge "$source_a" "$id_a" "$source_b" "$id_b") || {
         err "$(printf '%s' "$response" | jq -r '.error // "Merge failed"' 2>/dev/null)"
@@ -1177,15 +1177,15 @@ cmd_sessions() {
         ok "Merged sessions → $(printf '%s' "$response" | jq -r '.session.id // "?"') · $(printf '%s' "$response" | jq -r '.session.title // "Merged"')"
       fi ;;
     rename)
-      local source="aistack" id="" title="" json=0
+      local source="rosark" id="" title="" json=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --json) json=1; shift ;;
-          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          --source|-s) source="${2:-rosark}"; shift 2 ;;
           *) if [[ -z "$id" ]]; then id="$1"; else title="${*-}"; break; fi; shift ;;
         esac
       done
-      [[ -n "$id" && -n "$title" ]] || { err "usage: aistack sessions rename [--source SRC] <id|title> <new-title>"; return 2; }
+      [[ -n "$id" && -n "$title" ]] || { err "usage: rosark sessions rename [--source SRC] <id|title> <new-title>"; return 2; }
       local response
       response=$("$gtk" --session-rename "$source" "$id" "$title") || {
         err "$(printf '%s' "$response" | jq -r '.error // "Rename failed"' 2>/dev/null)"
@@ -1195,16 +1195,16 @@ cmd_sessions() {
         ok "$(printf '%s' "$response" | jq -r '.message // "Session renamed."')"
       fi ;;
     continue)
-      local source="aistack" id="" start_chat=0 json=0
+      local source="rosark" id="" start_chat=0 json=0
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --json) json=1; shift ;;
           --chat) start_chat=1; shift ;;
-          --source|-s) source="${2:-aistack}"; shift 2 ;;
+          --source|-s) source="${2:-rosark}"; shift 2 ;;
           *) id="$1"; shift ;;
         esac
       done
-      [[ -n "$id" ]] || { err "usage: aistack sessions continue [--source SRC] <id|title> [--chat]"; return 2; }
+      [[ -n "$id" ]] || { err "usage: rosark sessions continue [--source SRC] <id|title> [--chat]"; return 2; }
       local response
       response=$("$gtk" --session-copy "$source" "$id") || {
         err "$(printf '%s' "$response" | jq -r '.error // "Could not continue session"' 2>/dev/null)"
@@ -1218,10 +1218,10 @@ cmd_sessions() {
         printf '%s\n' "$response"
       else
         ok "Copied into Rosark session $new_id · $(printf '%s' "$response" | jq -r '.session.title // ""')"
-        say "Run: aistack chat $new_id"
+        say "Run: rosark chat $new_id"
       fi ;;
     *)
-      err "usage: aistack sessions [list [--source SRC|--all] [--json] | show <id> | new [title] | import <file> | export <id> [path] | fork <id> [title] | merge <id-a> <id-b> | rename <id> <title> | continue <id> [--chat]]"
+      err "usage: rosark sessions [list [--source SRC|--all] [--json] | show <id> | new [title] | import <file> | export <id> [path] | fork <id> [title] | merge <id-a> <id-b> | rename <id> <title> | continue <id> [--chat]]"
       return 2 ;;
   esac
 }
@@ -1303,7 +1303,7 @@ cmd_mcp() {
              shift ;;
         esac
       done
-      [[ -n "$target" ]] || { err 'usage: aistack mcp add <label> <command-or-url> [args...]'; return 2; }
+      [[ -n "$target" ]] || { err 'usage: rosark mcp add <label> <command-or-url> [args...]'; return 2; }
       local payload
       if (( ${#extra_args[@]} > 0 )); then
         local args_json
@@ -1331,7 +1331,7 @@ cmd_mcp() {
           *) target="$1"; shift ;;
         esac
       done
-      [[ -n "$target" ]] || { err "usage: aistack mcp $action <id|label>"; return 2; }
+      [[ -n "$target" ]] || { err "usage: rosark mcp $action <id|label>"; return 2; }
       local op="$action"; [[ "$op" == "rm" ]] && op="remove"
       local payload response
       payload=$(jq -nc --arg target "$target" '{target:$target}')
@@ -1367,7 +1367,7 @@ cmd_mcp() {
         fi
       fi ;;
     *)
-      err "usage: aistack mcp [list [--json] | tools [--json] | add <label> <command-or-url> [args...] | enable|disable|toggle|remove <id|label> | detect [--json]]"
+      err "usage: rosark mcp [list [--json] | tools [--json] | add <label> <command-or-url> [args...] | enable|disable|toggle|remove <id|label> | detect [--json]]"
       return 2 ;;
   esac
 }
@@ -1464,7 +1464,7 @@ cmd_api() {
       [[ -z "$model" && ${#pos[@]} -ge 3 ]] && model="${pos[2]}"
       [[ -z "$key" && ${#pos[@]} -ge 4 ]] && key="${pos[3]}"
       [[ -n "$label" && -n "$base" && -n "$model" ]] || {
-        err 'usage: aistack api add <label> <base-url> <model> [--key KEY] [--vision]'
+        err 'usage: rosark api add <label> <base-url> <model> [--key KEY] [--vision]'
         return 2
       }
       local payload response
@@ -1495,7 +1495,7 @@ cmd_api() {
           *) target="$1"; shift ;;
         esac
       done
-      [[ -n "$target" ]] || { err "usage: aistack api edit <id|label> [--label L] [--base URL] [--model M] [--key KEY|--clear-key] [--vision on|off]"; return 2; }
+      [[ -n "$target" ]] || { err "usage: rosark api edit <id|label> [--label L] [--base URL] [--model M] [--key KEY|--clear-key] [--vision on|off]"; return 2; }
       local jqargs=() filter='{target:$target'
       jqargs+=(--arg target "$target")
       if (( label_set )); then filter+=',label:$label'; jqargs+=(--arg label "$label"); fi
@@ -1519,7 +1519,7 @@ cmd_api() {
       fi ;;
     use|select|active)
       local target="${1:-}"
-      [[ -n "$target" ]] || { err "usage: aistack api use <id|label>"; return 2; }
+      [[ -n "$target" ]] || { err "usage: rosark api use <id|label>"; return 2; }
       local payload response
       payload=$(jq -nc --arg target "$target" '{target:$target}')
       response=$(api_call use "$payload") || { err "$(api_result_error "$response")"; return 1; }
@@ -1529,7 +1529,7 @@ cmd_api() {
       ok "Active API profile: $(printf '%s' "$response" | jq -r '.profile.label // "API"')" ;;
     remove|rm)
       local target="${1:-}"
-      [[ -n "$target" ]] || { err "usage: aistack api remove <id|label>"; return 2; }
+      [[ -n "$target" ]] || { err "usage: rosark api remove <id|label>"; return 2; }
       local payload response
       payload=$(jq -nc --arg target "$target" '{target:$target}')
       response=$(api_call remove "$payload") || { err "$(api_result_error "$response")"; return 1; }
@@ -1553,7 +1553,7 @@ cmd_api() {
         return 1
       fi ;;
     *)
-      err "usage: aistack api [list [--json] | source [local|api] | add <label> <base> <model> [--key KEY] [--vision] | edit <id|label> ... | use <id|label> | remove <id|label> | detect [--json]]"
+      err "usage: rosark api [list [--json] | source [local|api] | add <label> <base> <model> [--key KEY] [--vision] | edit <id|label> ... | use <id|label> | remove <id|label> | detect [--json]]"
       return 2 ;;
   esac
 }
@@ -1604,7 +1604,7 @@ cmd_endpoints() {
       printf '\n' ;;
     set)
       local which="${1:-}" url="${2:-}"
-      [[ -n "$which" && $# -ge 2 ]] || { err "usage: aistack endpoints set <lu|strata|gpt4all> <base-url|default>"; return 2; }
+      [[ -n "$which" && $# -ge 2 ]] || { err "usage: rosark endpoints set <lu|strata|gpt4all> <base-url|default>"; return 2; }
       local key label
       case "${which,,}" in
         lu|locallyuncensored|locally-uncensored) key="lu_api_base"; label="Locally Uncensored" ;;
@@ -1621,7 +1621,7 @@ cmd_endpoints() {
       ok "$label endpoint set" ;;
     token|key)
       local which="${1:-}" value="${2:-}" mode="${3:-}"
-      [[ -n "$which" ]] || { err "usage: aistack endpoints token <lu|strata|gpt4all> [value|--clear]"; return 2; }
+      [[ -n "$which" ]] || { err "usage: rosark endpoints token <lu|strata|gpt4all> [value|--clear]"; return 2; }
       local key label
       case "${which,,}" in
         lu|locallyuncensored|locally-uncensored) key="lu_api_token"; label="Locally Uncensored" ;;
@@ -1642,7 +1642,7 @@ cmd_endpoints() {
       config_set_string "$key" "$value" || return 1
       if [[ -z "$value" ]]; then ok "$label token cleared"; else ok "$label token updated"; fi ;;
     *)
-      err "usage: aistack endpoints [show [--json] | set <lu|strata|gpt4all> <url|default> | token <lu|strata|gpt4all> [value|--clear]]"
+      err "usage: rosark endpoints [show [--json] | set <lu|strata|gpt4all> <url|default> | token <lu|strata|gpt4all> [value|--clear]]"
       return 2 ;;
   esac
 }
@@ -1677,7 +1677,7 @@ cmd_prefs() {
       printf '\n' ;;
     get)
       local key="${1:-}"
-      [[ -n "$key" ]] || { err "usage: aistack prefs get <key>"; return 2; }
+      [[ -n "$key" ]] || { err "usage: rosark prefs get <key>"; return 2; }
       case "$key" in
         default_task|temperature|max_tokens|disable_reasoning|system_prompt)
           cfg_get "$key" ""; printf '\n' ;;
@@ -1685,7 +1685,7 @@ cmd_prefs() {
       esac ;;
     set)
       local key="${1:-}" value="${2:-}"
-      [[ -n "$key" && $# -ge 2 ]] || { err "usage: aistack prefs set <default_task|temperature|max_tokens|disable_reasoning|system_prompt> <value>"; return 2; }
+      [[ -n "$key" && $# -ge 2 ]] || { err "usage: rosark prefs set <default_task|temperature|max_tokens|disable_reasoning|system_prompt> <value>"; return 2; }
       case "$key" in
         default_task)
           case "${value,,}" in
@@ -1713,7 +1713,7 @@ cmd_prefs() {
       esac
       ok "$key updated" ;;
     *)
-      err "usage: aistack prefs [show [--json] | get <key> | set <key> <value>]"
+      err "usage: rosark prefs [show [--json] | get <key> | set <key> <value>]"
       return 2 ;;
   esac
 }
@@ -1772,7 +1772,7 @@ cmd_tuning() {
       local mode="${1:-}"
       case "${mode,,}" in
         auto|manual) mode="${mode,,}" ;;
-        *) err "usage: aistack tuning mode auto|manual"; return 2 ;;
+        *) err "usage: rosark tuning mode auto|manual"; return 2 ;;
       esac
       local tmp
       tmp=$(mktemp) || return 1
@@ -1781,7 +1781,7 @@ cmd_tuning() {
       else rm -f "$tmp"; err "Could not update tuning mode"; return 1; fi ;;
     recommend)
       local key="${1:-}"
-      [[ -n "$key" ]] || { err "usage: aistack tuning recommend <model-key>"; return 2; }
+      [[ -n "$key" ]] || { err "usage: rosark tuning recommend <model-key>"; return 2; }
       local response rec
       response=$(tuning_json) || { err "Could not read tuning recommendations"; return 1; }
       rec=$(printf '%s' "$response" | jq -c --arg k "$key" '.models[$k] // empty' 2>/dev/null)
@@ -1800,7 +1800,7 @@ cmd_tuning() {
       else rm -f "$tmp"; err "Could not save tuning"; return 1; fi ;;
     set)
       local key="${1:-}"
-      [[ -n "$key" ]] || { err "usage: aistack tuning set <model-key> [--context N] [--gpu max|off|0..1] [--parallel N] [--ttl N]"; return 2; }
+      [[ -n "$key" ]] || { err "usage: rosark tuning set <model-key> [--context N] [--gpu max|off|0..1] [--parallel N] [--ttl N]"; return 2; }
       shift
       local jqargs=() filter='{context:$context,gpu:$gpu,parallel:$parallel,ttl:$ttl}'
       local has_any=0 ctx_val="" gpu_val="" par_val="" ttl_val=""
@@ -1834,7 +1834,7 @@ cmd_tuning() {
       else rm -f "$tmp"; err "Could not save tuning"; return 1; fi ;;
     apply)
       local key="${1:-}"
-      [[ -n "$key" ]] || { err "usage: aistack tuning apply <model-key>"; return 2; }
+      [[ -n "$key" ]] || { err "usage: rosark tuning apply <model-key>"; return 2; }
       local response rec override settings gpu ctx par
       response=$(tuning_json) || { err "Could not read tuning recommendations"; return 1; }
       rec=$(printf '%s' "$response" | jq -c --arg k "$key" '.models[$k] // empty' 2>/dev/null)
@@ -1849,7 +1849,7 @@ cmd_tuning() {
       info "Applying tuning for $key: context $ctx · GPU $gpu · $par parallel"
       cmd_load "$key" --gpu "$gpu" -c "$ctx" --parallel "$par" ;;
     *)
-      err "usage: aistack tuning [show [--json] | mode auto|manual | recommend <model> | set <model> [--context N] [--gpu VAL] [--parallel N] [--ttl N] | apply <model>]"
+      err "usage: rosark tuning [show [--json] | mode auto|manual | recommend <model> | set <model> [--context N] [--gpu VAL] [--parallel N] [--ttl N] | apply <model>]"
       return 2 ;;
   esac
 }
@@ -1861,7 +1861,7 @@ cmd_diagnostics() {
   local gtk; gtk=$(gtk_bin) && gtk="$(command -v "$gtk")" || gtk="missing"
   local sessions_count=0 mcp_count=0
   if [[ "$gtk" != "missing" ]]; then
-    sessions_count=$("$gtk" --sessions-json aistack 2>/dev/null | jq -r '.sessions | length' 2>/dev/null || echo 0)
+    sessions_count=$("$gtk" --sessions-json rosark 2>/dev/null | jq -r '.sessions | length' 2>/dev/null || echo 0)
   fi
   mcp_count=$(jq -r '(.mcp_servers // []) | length' "$CONFIG_FILE" 2>/dev/null || echo 0)
   if (( jsonflag )); then
@@ -1901,7 +1901,7 @@ cmd_reset() {
   for arg in "$@"; do
     case "$arg" in
       --yes|-y) yes=1 ;;
-      -h|--help) say "usage: aistack reset [--yes]"; return 0 ;;
+      -h|--help) say "usage: rosark reset [--yes]"; return 0 ;;
       *) err "unknown option: $arg"; return 2 ;;
     esac
   done
@@ -1936,7 +1936,7 @@ cmd_reset() {
     err "Factory reset failed"; return 1
   fi
   ok "Factory reset complete — settings, profiles, frame layers, sessions, chats and caches were cleared."
-  say "Start again with: aistack up   (or open the GUI with: aistack ui aistack)"
+  say "Start again with: rosark up   (or open the GUI with: rosark ui rosark)"
 }
 
 # ── interactive menu ──────────────────────────────────────────────────────
@@ -1972,7 +1972,7 @@ menu_load() {
 menu_pick_source() {
   local title="${1:-Select source}"
   wt_menu "$title" "Choose which app's sessions to use" 17 66 9 \
-    aistack "Rosark" \
+    rosark "Rosark" \
     opencode "OpenCode" \
     lmstudio "LM Studio" \
     lu "Locally Uncensored" \
@@ -1982,7 +1982,7 @@ menu_pick_source() {
 }
 
 menu_pick_session() {
-  local source="${1:-aistack}" gtk
+  local source="${1:-rosark}" gtk
   gtk=$(gtk_bin) || return 1
   local response args=() id title
   response=$("$gtk" --sessions-json "$source" 2>/dev/null) || return 1
@@ -2521,12 +2521,12 @@ menu_services() {
       5)
         local t
         t=$(wt_menu "Open GUI apps" "Choose app" 17 66 6 \
-          all "All apps" aistack "Rosark" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
+          all "All apps" rosark "Rosark" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
         cmd_ui "$t"; pause_menu ;;
       6)
         local t
         t=$(wt_menu "Close GUI apps" "Choose app" 17 66 6 \
-          all "All apps" aistack "Rosark" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
+          all "All apps" rosark "Rosark" opencode "OpenCode" lmstudio "LM Studio" hermes "Hermes") || continue
         cmd_close "$t"; pause_menu ;;
       7) cmd_up; pause_menu ;;
       8) cmd_down; pause_menu ;;
@@ -2571,7 +2571,7 @@ menu_reset() {
 }
 
 cmd_menu() {
-  have whiptail || { err "whiptail not installed; use subcommands instead (aistack --help)"; return 1; }
+  have whiptail || { err "whiptail not installed; use subcommands instead (rosark --help)"; return 1; }
   while true; do
     local choice source active_profile
     source=$(cfg_get model_source local)
@@ -2615,7 +2615,7 @@ Local backends: OpenCode · LM Studio · Hermes · Locally Uncensored · Strata 
 
 usage() {
   cat <<EOF
-${B}aistack${R} v${VERSION} — terminal companion for Rosark
+${B}rosark${R} v${VERSION} — terminal companion for Rosark
 
 Mirrors the usable sections of the GTK app:
   Status · Models & backends · Chat · Sessions · MCP servers & tools
@@ -2626,77 +2626,77 @@ appearance profiles, Spout2, chatbox bubbles/fonts, GUI debug settings)
 are intentionally not exposed here.
 
 Usage:
-  aistack status [--json|--watch]   status of all supported backends
-  aistack up                        start core services + open GUI apps
-  aistack down                      close GUI apps + stop core services
-  aistack start|stop|restart [all|opencode|lmstudio|hermes]
-  aistack ui|close [all|aistack|opencode|lmstudio|hermes]
+  rosark status [--json|--watch]   status of all supported backends
+  rosark up                        start core services + open GUI apps
+  rosark down                      close GUI apps + stop core services
+  rosark start|stop|restart [all|opencode|lmstudio|hermes]
+  rosark ui|close [all|rosark|opencode|lmstudio|hermes]
 
 Models & tuning:
-  aistack models [--json]           models, local endpoints, API profiles
-  aistack load <model-key> [flags]  load an LM Studio model
-  aistack unload                    unload all LM Studio models
-  aistack tuning [show] [--json]    hardware, recommendations, tuning mode
-  aistack tuning mode auto|manual
-  aistack tuning recommend <model-key>
-  aistack tuning set <model-key> [--context N] [--gpu max|off|0..1] [--parallel N] [--ttl N]
-  aistack tuning apply <model-key>  save recommendation/override and load model
+  rosark models [--json]           models, local endpoints, API profiles
+  rosark load <model-key> [flags]  load an LM Studio model
+  rosark unload                    unload all LM Studio models
+  rosark tuning [show] [--json]    hardware, recommendations, tuning mode
+  rosark tuning mode auto|manual
+  rosark tuning recommend <model-key>
+  rosark tuning set <model-key> [--context N] [--gpu max|off|0..1] [--parallel N] [--ttl N]
+  rosark tuning apply <model-key>  save recommendation/override and load model
 
 Chat & sessions:
-  aistack ask "<prompt>" [--task auto|general|code|quick|reasoning|vision]
+  rosark ask "<prompt>" [--task auto|general|code|quick|reasoning|vision]
                          [--model NAME] [--backend lmstudio|hermes|lu|strata|gpt4all|api]
                          [--session ID|new] [--title TITLE]
                                     one-shot chat through configured model/backend
-  aistack chat [new|latest|<session-id>] [--title T]
+  rosark chat [new|latest|<session-id>] [--title T]
                          [--task T] [--model NAME] [--backend NAME]
                                     interactive multi-turn CLI chat with saved session
-  aistack sessions [list [--source SRC|--all] [--json]]
-  aistack sessions show [--source SRC] <id|title> [--json]
-  aistack sessions new [title]
-  aistack sessions import <file.json> [fallback-title]
-  aistack sessions export [--source SRC] <id|title> [output.json]
-  aistack sessions fork [--source SRC] <id|title> [new-title]
-  aistack sessions merge [--source-a SRC] [--source-b SRC] <id-a> <id-b>
-  aistack sessions rename [--source SRC] <id|title> <new-title>
-  aistack sessions continue [--source SRC] <id|title> [--chat]
+  rosark sessions [list [--source SRC|--all] [--json]]
+  rosark sessions show [--source SRC] <id|title> [--json]
+  rosark sessions new [title]
+  rosark sessions import <file.json> [fallback-title]
+  rosark sessions export [--source SRC] <id|title> [output.json]
+  rosark sessions fork [--source SRC] <id|title> [new-title]
+  rosark sessions merge [--source-a SRC] [--source-b SRC] <id-a> <id-b>
+  rosark sessions rename [--source SRC] <id|title> <new-title>
+  rosark sessions continue [--source SRC] <id|title> [--chat]
 
 MCP & endpoints/API:
-  aistack mcp [list [--json]]       configured MCP servers
-  aistack mcp tools [--json]        MCP tool definitions
-  aistack mcp add <label> <command-or-url> [args...]
-  aistack mcp enable|disable|toggle|remove <id|label>
-  aistack mcp detect [--json]       detect MCP server configs from other apps
-  aistack endpoints [show [--json]]
-  aistack endpoints set <lu|strata|gpt4all> <base-url|default>
-  aistack endpoints token <lu|strata|gpt4all> [value|--clear]
-  aistack api [list [--json]]       API profiles and active source
-  aistack api source local|api
-  aistack api add <label> <base-url> <model> [--key KEY] [--vision]
-  aistack api edit <id|label> [--label L] [--base URL] [--model M]
+  rosark mcp [list [--json]]       configured MCP servers
+  rosark mcp tools [--json]        MCP tool definitions
+  rosark mcp add <label> <command-or-url> [args...]
+  rosark mcp enable|disable|toggle|remove <id|label>
+  rosark mcp detect [--json]       detect MCP server configs from other apps
+  rosark endpoints [show [--json]]
+  rosark endpoints set <lu|strata|gpt4all> <base-url|default>
+  rosark endpoints token <lu|strata|gpt4all> [value|--clear]
+  rosark api [list [--json]]       API profiles and active source
+  rosark api source local|api
+  rosark api add <label> <base-url> <model> [--key KEY] [--vision]
+  rosark api edit <id|label> [--label L] [--base URL] [--model M]
                          [--key KEY|--clear-key] [--vision on|off]
-  aistack api use <id|label> | remove <id|label>
-  aistack api detect [--json]       list models from the active API
+  rosark api use <id|label> | remove <id|label>
+  rosark api detect [--json]       list models from the active API
 
 Preferences, services, maintenance:
-  aistack prefs [show [--json]] | get <key> | set <key> <value>
+  rosark prefs [show [--json]] | get <key> | set <key> <value>
                                     default_task, temperature, max_tokens,
                                     disable_reasoning, system_prompt
-  aistack logs <component> [-f]     opencode | lmstudio | hermes
-  aistack doctor                    health & dependency checks
-  aistack diagnostics [--json]      non-secret diagnostic summary
-  aistack autostart on|off|status   start minimized to tray at login
-  aistack tray start|stop|status    system-tray helper
-  aistack config get|set <k> <v>    raw shared config access (JSON values)
-  aistack reset [--yes]             factory reset settings/sessions/chats/caches
-  aistack menu                      sectioned interactive menu
-  aistack version                   show version
+  rosark logs <component> [-f]     opencode | lmstudio | hermes
+  rosark doctor                    health & dependency checks
+  rosark diagnostics [--json]      non-secret diagnostic summary
+  rosark autostart on|off|status   start minimized to tray at login
+  rosark tray start|stop|status    system-tray helper
+  rosark config get|set <k> <v>    raw shared config access (JSON values)
+  rosark reset [--yes]             factory reset settings/sessions/chats/caches
+  rosark menu                      sectioned interactive menu
+  rosark version                   show version
 
 Notes:
   • start/stop/restart and logs apply to the service-capable core backends:
     OpenCode, LM Studio and Hermes.
   • Locally Uncensored, Strata, GPT4All and external API profiles are
     managed via endpoints/api and used by status, models, ask/chat and doctor.
-  • aistack ask/chat do not expose tools, screenshots, webcam, voice, avatar
+  • rosark ask/chat do not expose tools, screenshots, webcam, voice, avatar
     or GUI-only visual options.
 
 Environment overrides:
@@ -2704,12 +2704,12 @@ Environment overrides:
   HERMES_KEY_FILE  LM_HOST  HERMES_HOST  GPT4ALL_API_BASE
 
 Examples:
-  aistack up
-  aistack start lmstudio && aistack load openai/gpt-oss-20b@mxfp4
-  aistack chat latest
-  aistack ask "Summarize the current workspace" --backend api
-  aistack status --watch
-  aistack menu
+  rosark up
+  rosark start lmstudio && rosark load openai/gpt-oss-20b@mxfp4
+  rosark chat latest
+  rosark ask "Summarize the current workspace" --backend api
+  rosark status --watch
+  rosark menu
 EOF
 }
 
@@ -2744,7 +2744,7 @@ main() {
     autostart) cmd_autostart "${1:-status}" ;;
     tray) cmd_tray "${1:-status}" ;;
     menu) cmd_menu ;;
-    version|-v|--version) say "aistack $VERSION" ;;
+    version|-v|--version) say "rosark $VERSION" ;;
     help|-h|--help) usage ;;
     *) err "unknown command: $cmd"; usage; return 2 ;;
   esac

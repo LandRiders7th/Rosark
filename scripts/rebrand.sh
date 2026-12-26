@@ -6,7 +6,7 @@
 #   ./scripts/rebrand.sh --name "My App" --app-id "com.example.MyApp"
 #   ./scripts/rebrand.sh --icon path/to/icon.svg   # or .png
 #
-# The internal runtime folder ~/.config/aistack and the CLI command names are
+# The internal runtime folder ~/.config/rosark and the CLI command names are
 # intentionally left as-is so existing settings and sessions keep loading.
 set -euo pipefail
 
@@ -52,9 +52,9 @@ upper = (
 )
 
 name_files = [
-    "src/aistack-gtk/aistack-gtk",
-    "src/aistack-tray/aistack-tray",
-    "src/aistack/aistack",
+    "src/rosark-gtk/rosark-gtk",
+    "src/rosark-tray/rosark-tray",
+    "src/rosark/rosark",
     "src/vrm-viewer/main.js",
     "src/vrm-viewer/viewer.js",
     "src/vrm-viewer/viewer.html",
@@ -70,8 +70,8 @@ name_files = [
     f"docs/{OLD_NAME.upper()}.md",
 ]
 id_files = [
-    "src/aistack-gtk/aistack-gtk",
-    "src/aistack-tray/aistack-tray",
+    "src/rosark-gtk/rosark-gtk",
+    "src/rosark-tray/rosark-tray",
     f"share/applications/{OLD_ID}.desktop",
     "install.sh",
     "uninstall.sh",
@@ -171,9 +171,9 @@ print("rebranded")
 PY
 
 # Cheap syntax checks so a rename cannot break the tree.
-python3 -c "compile(open('$REPO/src/aistack-gtk/aistack-gtk').read(), 'aistack-gtk', 'exec')"
-python3 -c "compile(open('$REPO/src/aistack-tray/aistack-tray').read(), 'aistack-tray', 'exec')"
-bash -n "$REPO/src/aistack/aistack"
+python3 -c "compile(open('$REPO/src/rosark-gtk/rosark-gtk').read(), 'rosark-gtk', 'exec')"
+python3 -c "compile(open('$REPO/src/rosark-tray/rosark-tray').read(), 'rosark-tray', 'exec')"
+bash -n "$REPO/src/rosark/rosark"
 bash -n "$REPO/install.sh"
 bash -n "$REPO/uninstall.sh"
 node --check "$REPO/src/vrm-viewer/main.js" 2>/dev/null || true
