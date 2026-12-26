@@ -16,7 +16,11 @@ The project is entirely self-contained in this folder:
 - **`vrm-viewer`** — Electron renderer for VRM avatars with a chatbox, TTS,
   desktop mode, selfie awareness and optional Spout2/PipeWire output for OBS.
   
-As seen in https://www.youtube.com/live/hw9duU24doY?si=rxjU70xamT4dXptr
+<p align="center">
+  <a href="https://www.youtube.com/live/hw9duU24doY?si=rxjU70xamT4dXptr" title="Watch the Rosark demo video">
+    <img src="https://img.youtube.com/vi/hw9duU24doY/maxresdefault.jpg" alt="Watch the Rosark demo video on YouTube" width="640">
+  </a>
+</p>
 
 ## Quick start
 
