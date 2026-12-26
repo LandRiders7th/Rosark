@@ -66,52 +66,6 @@ docs/                 CLI reference
 scripts/              helper scripts (rebrand, dev checks)
 ```
 
-## Renaming the app and changing the icon
-
-You can rebrand at any time; nothing is published until you push to GitHub.
-
-- The display name (“Rosark”) and app ID (`io.github.rosark.Rosark`) are
-  used in the desktop entry, scripts and icon filenames. The helper
-  `scripts/rebrand.sh` updates all of them in one go:
-
-  ```bash
-  ./scripts/rebrand.sh --name "My App" --app-id "com.example.MyApp"
-  ```
-
-- App icon: replace `share/icons/hicolor/scalable/apps/io.github.rosark.Rosark.svg`
-  and the matching PNG sizes under `share/icons/hicolor/*x*/apps/`, keeping the
-  app ID in the filename (if you renamed the app ID, rename these files to
-  match). Tray icon: `share/icons/hicolor/64x64/apps/rosark-tray.png`.
-- The repository name on GitHub can be changed at any time in
-  **Settings → General**, and the local folder name is free too.
-
-## Publishing to GitHub
-
-This folder is already a local git repository with an initial commit; you can
-rename both the folder and the GitHub repository at any time before or after
-publishing.
-
-1. Create an empty repository on GitHub. Choose **Private** first while you
-   check everything, then switch it to public later in **Settings → General →
-   Danger Zone**.
-2. Point this checkout at it and push (replace `<you>/<repo>`):
-
-   ```bash
-   git remote add origin https://github.com/<you>/<repo>.git
-   # or: git remote add origin git@github.com:<you>/<repo>.git
-   git push -u origin main
-   ```
-
-   With the GitHub CLI installed, `gh repo create <repo> --private --source=. --push`
-   does both steps. HTTPS pushes ask for a personal access token; SSH pushes
-   need your SSH key added to GitHub.
-3. Review the repo on GitHub (files, README, icon). Rename the repository in
-   **Settings → General → Repository name** whenever you like; GitHub keeps
-   redirects from the old name.
-
-Never commit `~/.config/aistack` — it holds API keys, settings, sessions and
-chat history. The included `.gitignore` already excludes local runtime data.
-
 ## Third-party components
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Bundled MIT-licensed:
