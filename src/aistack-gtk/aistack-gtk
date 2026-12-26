@@ -1106,6 +1106,7 @@ BUILD_MODE_PROMPT = (
 
 DEFAULT_CONFIG = {
     "minimize_to_tray": True,
+    "sessions_panel_fraction": 0.125,
     "autostart": False,
     "default_task": "auto",
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
@@ -2012,11 +2013,14 @@ CSS = """
 .theme-row-selected {
     background-color: alpha(@accent_color, 0.22);
 }
-.window-resize-grip {
+.window-resize-grip,
+.sessions-resize-grip {
     opacity: 0;
     transition: opacity 120ms ease;
 }
-.window-resize-grip:hover {
+.window-resize-grip:hover,
+.sessions-resize-grip:hover,
+.sessions-resize-grip.sessions-resize-dragging {
     opacity: 1;
 }
 .chat-empty-state {
@@ -15389,6 +15393,12 @@ class MainWindow(Adw.ApplicationWindow):
                 grip.queue_draw()
             except (AttributeError, TypeError):
                 pass
+        sessions_grip = getattr(self, "sessions_resize_grip", None)
+        if sessions_grip is not None:
+            try:
+                sessions_grip.queue_draw()
+            except (AttributeError, TypeError):
+                pass
         area = getattr(self, "mic_meter_area", None)
         if area is not None and hasattr(self, "_token_request_active"):
             area.queue_draw()
@@ -15686,15 +15696,35 @@ class MainWindow(Adw.ApplicationWindow):
         )
         self.sessions_panel = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         self.sessions_panel.add_css_class("sessions-panel")
-        self.sessions_panel.append(self.sessions_page)
+        self.sessions_page.set_hexpand(True)
+        self.sessions_page.set_vexpand(True)
+        self._sessions_fraction = self._normalize_sessions_fraction(
+            self.cfg.get("sessions_panel_fraction", 0.125)
+        )
+        # Let the page scroll horizontally when the panel is dragged narrow
+        # (down to 1/8 of the window) instead of forcing the panel wider.
+        self._sessions_page_scroll = Gtk.ScrolledWindow()
+        self._sessions_page_scroll.set_policy(
+            Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER
+        )
+        self._sessions_page_scroll.set_hexpand(True)
+        self._sessions_page_scroll.set_vexpand(True)
+        try:
+            self._sessions_page_scroll.set_propagate_natural_width(False)
+        except (AttributeError, TypeError):
+            pass
+        self._sessions_page_scroll.set_child(self.sessions_page)
+        self.sessions_panel.append(self._sessions_page_scroll)
+        self._build_sessions_resize_grip()
         self.sessions_split = Adw.OverlaySplitView()
         self.sessions_split.set_sidebar(self.sessions_panel)
         self.sessions_split.set_content(self.view_stack)
-        self.sessions_split.set_collapsed(True)
+        # Side-by-side so sidebar-width-fraction is honored. Stored as a
+        # fraction of the window: 1/8 by default, scalable via the edge grip.
+        # Phone-sized windows raise the floor to half the window width.
+        self.sessions_split.set_collapsed(False)
         self.sessions_split.set_show_sidebar(False)
-        self.sessions_split.set_sidebar_width_fraction(0.25)
-        # A small minimum keeps the window resizable on narrow screens; the
-        # fraction is raised dynamically when the window is phone-sized.
+        self.sessions_split.set_sidebar_width_fraction(self._sessions_fraction)
         self.sessions_split.set_min_sidebar_width(0)
         self.sessions_split.set_max_sidebar_width(660)
         self.sessions_split.set_enable_show_gesture(False)
@@ -15766,6 +15796,192 @@ class MainWindow(Adw.ApplicationWindow):
         self.add_controller(front_drag)
         self.connect("map", self._on_window_mapped)
         self._on_window_size_changed()
+
+    @staticmethod
+    def _normalize_sessions_fraction(value):
+        try:
+            fraction = float(value)
+        except (TypeError, ValueError):
+            fraction = 0.125
+        if not math.isfinite(fraction):
+            fraction = 0.125
+        return max(0.06, min(0.9, fraction))
+
+    @staticmethod
+    def _sessions_mobile_size(width, height=0):
+        try:
+            w = int(width or 0)
+            h = int(height or 0)
+        except (TypeError, ValueError):
+            return False
+        return (0 < w <= 480) or (h > 0 and h <= 560)
+
+    def _sessions_fraction_bounds(self, width, height=0):
+        if self._sessions_mobile_size(width, height):
+            # On phone-sized resolutions the panel can at least cover half
+            # the screen (the default 1/8 would be unusably narrow).
+            return 0.5, 0.9
+        return 0.06, 0.85
+
+    def _apply_sessions_panel_width(self, width=None):
+        split = getattr(self, "sessions_split", None)
+        if split is None:
+            return
+        if width is None or width <= 0:
+            try:
+                width = int(split.get_width() or 0)
+            except (AttributeError, TypeError):
+                width = 0
+        if width <= 0:
+            try:
+                width = int(self._window_dimensions()[0] or 0)
+            except (AttributeError, TypeError, ValueError):
+                width = 0
+        stored = self._normalize_sessions_fraction(
+            getattr(self, "_sessions_fraction", 0.125)
+        )
+        if width <= 0:
+            try:
+                split.set_sidebar_width_fraction(stored)
+            except (AttributeError, TypeError):
+                pass
+            return
+        try:
+            height = int(self._window_dimensions()[1] or 0)
+        except (AttributeError, TypeError, ValueError):
+            height = 0
+        min_frac, max_frac = self._sessions_fraction_bounds(width, height)
+        target = max(min_frac, min(max_frac, stored))
+        try:
+            if split.get_collapsed():
+                split.set_collapsed(False)
+            split.set_min_sidebar_width(int(round(width * min_frac)))
+            split.set_max_sidebar_width(
+                max(660, int(round(width * max_frac)))
+            )
+            if abs(float(split.get_sidebar_width_fraction()) - target) > 0.0005:
+                split.set_sidebar_width_fraction(target)
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+    def _build_sessions_resize_grip(self):
+        grip = Gtk.DrawingArea()
+        grip.add_css_class("sessions-resize-grip")
+        grip.set_content_width(16)
+        grip.set_size_request(16, -1)
+        grip.set_hexpand(False)
+        grip.set_vexpand(True)
+        grip.set_valign(Gtk.Align.FILL)
+        grip.set_tooltip_text("Drag to resize the Sessions panel")
+        grip.set_draw_func(self._draw_sessions_resize_grip)
+        try:
+            grip.set_cursor(Gdk.Cursor.new_from_name("ew-resize"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            grip.set_can_focus(False)
+            grip.set_focus_on_click(False)
+        except (AttributeError, TypeError):
+            pass
+        drag = Gtk.GestureDrag()
+        drag.set_button(1)
+        drag.connect("drag-begin", self._on_sessions_resize_drag_begin)
+        drag.connect("drag-update", self._on_sessions_resize_drag_update)
+        drag.connect("drag-end", self._on_sessions_resize_drag_end)
+        grip.add_controller(drag)
+        self.sessions_resize_grip = grip
+        self.sessions_panel.append(grip)
+
+    def _draw_sessions_resize_grip(self, _area, cr, width, height):
+        color = str(getattr(self, "_resize_grip_color", "") or "#f2f2f5")
+        try:
+            r, g, b = hex_rgb(color)
+        except Exception:  # noqa: BLE001
+            r, g, b = 0.95, 0.95, 0.96
+        cell = 2.8
+        step = 5.8
+        grid = step * 2 + cell
+        ox = max(0.0, (width - grid) / 2.0)
+        oy = max(0.0, (height - grid) / 2.0)
+        for i in range(3):
+            for j in range(3):
+                alpha = max(0.35, 0.95 - 0.16 * (i + j))
+                cr.set_source_rgba(r, g, b, alpha)
+                cr.rectangle(ox + i * step, oy + j * step, cell, cell)
+                cr.fill()
+
+    def _on_sessions_resize_drag_begin(self, gesture, _start_x, _start_y):
+        split = getattr(self, "sessions_split", None)
+        width = int(self._window_dimensions()[0] or self.get_width() or 0)
+        if split is None or width <= 0:
+            self._sessions_drag_state = None
+            return
+        try:
+            base = float(split.get_sidebar_width_fraction())
+        except (AttributeError, TypeError, ValueError):
+            base = self._normalize_sessions_fraction(
+                getattr(self, "_sessions_fraction", 0.125)
+            )
+        try:
+            height = int(self._window_dimensions()[1] or 0)
+        except (AttributeError, TypeError, ValueError):
+            height = 0
+        min_frac, max_frac = self._sessions_fraction_bounds(width, height)
+        base = max(min_frac, min(max_frac, base))
+        self._sessions_drag_state = {
+            "start_fraction": base,
+            "fraction": base,
+            "gesture": gesture,
+        }
+        grip = getattr(self, "sessions_resize_grip", None)
+        if grip is not None:
+            try:
+                grip.add_css_class("sessions-resize-dragging")
+            except (AttributeError, TypeError):
+                pass
+
+    def _on_sessions_resize_drag_update(self, _gesture, offset_x, _offset_y):
+        state = getattr(self, "_sessions_drag_state", None)
+        if not state:
+            return
+        try:
+            dims = self._window_dimensions()
+            width = int(dims[0] or self.get_width() or 0)
+            height = int(dims[1] or 0)
+        except (AttributeError, TypeError, ValueError):
+            width, height = 0, 0
+        if width <= 0:
+            return
+        min_frac, max_frac = self._sessions_fraction_bounds(width, height)
+        fraction = float(state.get("start_fraction", 0.125)) + float(
+            offset_x or 0.0
+        ) / float(max(1, width))
+        fraction = max(min_frac, min(max_frac, fraction))
+        state["fraction"] = fraction
+        self._sessions_fraction = fraction
+        self._apply_sessions_panel_width(width)
+
+    def _on_sessions_resize_drag_end(self, _gesture, _offset_x, _offset_y):
+        state = getattr(self, "_sessions_drag_state", None)
+        self._sessions_drag_state = None
+        grip = getattr(self, "sessions_resize_grip", None)
+        if grip is not None:
+            try:
+                grip.remove_css_class("sessions-resize-dragging")
+            except (AttributeError, TypeError):
+                pass
+        if not state:
+            return
+        fraction = self._normalize_sessions_fraction(
+            state.get("fraction", getattr(self, "_sessions_fraction", 0.125))
+        )
+        self._sessions_fraction = fraction
+        self.cfg["sessions_panel_fraction"] = round(fraction, 4)
+        try:
+            save_config(self.cfg)
+        except OSError:
+            pass
+        self._apply_sessions_panel_width()
 
     def _build_window_resize_grips(self):
         root = getattr(self, "app_root_overlay", None)
@@ -16270,15 +16486,7 @@ class MainWindow(Adw.ApplicationWindow):
         if width > 0:
             self._apply_responsive_layout(width, height)
         if width > 0 and hasattr(self, "sessions_split"):
-            try:
-                fraction = 0.25
-                if abs(
-                    float(self.sessions_split.get_sidebar_width_fraction())
-                    - fraction
-                ) > 0.001:
-                    self.sessions_split.set_sidebar_width_fraction(fraction)
-            except (AttributeError, TypeError):
-                pass
+            self._apply_sessions_panel_width(width)
         if hasattr(self, "chat_scroll"):
             self._layout_chat_overlays()
         self._layout_front_layer_widgets()
@@ -16323,8 +16531,10 @@ class MainWindow(Adw.ApplicationWindow):
             if changed:
                 self.sessions_split.set_show_sidebar(visible)
         self._sync_session_toggle()
-        if visible and not changed and hasattr(self, "sessions_page"):
-            self.sessions_page.refresh()
+        if visible:
+            self._apply_sessions_panel_width()
+            if not changed and hasattr(self, "sessions_page"):
+                self.sessions_page.refresh()
         if not visible:
             self._clear_session_preview()
 
