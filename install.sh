@@ -39,6 +39,7 @@ install_path "$REPO/src/rosark-tray/rosark-tray" "$BIN/rosark-tray"
 chmod +x "$BIN/rosark" "$BIN/rosark-gtk" "$BIN/rosark-tray"
 
 # Runtime resources
+install_path "$REPO/VERSION" "$DATA/VERSION"
 install_path "$REPO/src/vrm-viewer" "$DATA/vrm-viewer"
 install_path "$REPO/share/icons/hicolor/64x64/apps/rosark-tray.png" "$DATA/rosark-tray.png"
 

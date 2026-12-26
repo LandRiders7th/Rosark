@@ -78,6 +78,67 @@ HOME = os.path.expanduser("~")
 # still finds the repo), then fall back to the classic ~/.local install.
 _SRC_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _SYSTEM_PREFIX = os.path.join(HOME, ".local")
+ROSARK_GITHUB_URL = "https://github.com/LandRiders7th/Rosark"
+ROSARK_VERSION_URL = (
+    "https://raw.githubusercontent.com/LandRiders7th/Rosark/main/VERSION"
+)
+
+
+def _read_app_version():
+    """Read VERSION beside the repo (or installed share data)."""
+    for path in (
+        os.path.join(os.path.dirname(_SRC_ROOT), "VERSION"),
+        os.path.join(_SYSTEM_PREFIX, "share", "rosark", "VERSION"),
+    ):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                value = handle.readline().strip()
+        except OSError:
+            continue
+        if value:
+            return value[:40]
+    return "1.0"
+
+
+APP_VERSION = _read_app_version()
+
+
+def parse_version_key(value):
+    """Return a numeric version tuple such as (1, 2, 0)."""
+    text = str(value or "").strip().lstrip("vV")
+    match = re.match(r"^(\d+(?:\.\d+)*)", text)
+    if not match:
+        return ()
+    return tuple(int(part) for part in match.group(1).split("."))
+
+
+def is_newer_remote_version(remote, local=None):
+    """True only when the remote version is greater than the local one."""
+    local_key = parse_version_key(APP_VERSION if local is None else local)
+    remote_key = parse_version_key(remote)
+    if not local_key or not remote_key:
+        return False
+    length = max(len(local_key), len(remote_key))
+    local_key += (0,) * (length - len(local_key))
+    remote_key += (0,) * (length - len(remote_key))
+    return remote_key > local_key
+
+
+def fetch_latest_github_version(timeout=4.0):
+    """Fetch the version file from the Rosark repository on GitHub."""
+    request = urllib.request.Request(
+        ROSARK_VERSION_URL,
+        headers={
+            "User-Agent": f"Rosark/{APP_VERSION}",
+            "Cache-Control": "no-cache",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read(128)
+    text = raw.decode("utf-8", "replace").strip()
+    return text.splitlines()[0].strip() if text else ""
+
+
 CONFIG_DIR = os.path.join(HOME, ".config/rosark")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
 CHAT_STORE_FILE = os.path.join(CONFIG_DIR, "avatar-chat.json")
@@ -8939,7 +9000,7 @@ def _mcp_stdio_session(server, call=None, timeout=20.0):
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "Rosark", "version": "1.0"},
+                    "clientInfo": {"name": "Rosark", "version": APP_VERSION},
                 },
             }
         )
@@ -9081,7 +9142,7 @@ def _mcp_http_session(server, call=None, timeout=20.0):
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "Rosark", "version": "1.0"},
+                "clientInfo": {"name": "Rosark", "version": APP_VERSION},
             },
         },
         session_id,
@@ -20274,7 +20335,7 @@ class MainWindow(Adw.ApplicationWindow):
             lines.append(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         except Exception:  # noqa: BLE001
             lines.append("Generated: unknown")
-        lines.append("App version: 1.0")
+        lines.append(f"App version: {APP_VERSION}")
 
         def section(title):
             lines.append("")
@@ -34150,10 +34211,49 @@ class MainWindow(Adw.ApplicationWindow):
         name.set_justify(Gtk.Justification.CENTER)
         content.append(name)
 
-        version = Gtk.Label(label="Version 1.0")
+        version = Gtk.Label(label=f"Version {APP_VERSION}")
         version.add_css_class("dim-label")
         version.set_halign(Gtk.Align.CENTER)
         content.append(version)
+
+        def on_details_link(_label, uri):
+            target = str(uri or "")
+            if target.startswith(("http://", "https://")):
+                try:
+                    Gio.AppInfo.launch_default_for_uri(target, None)
+                except (GLib.Error, AttributeError, TypeError):
+                    try:
+                        subprocess.Popen(
+                            ["xdg-open", target],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                    except OSError:
+                        pass
+            return True
+
+        update_btn = Gtk.Button()
+        update_btn.add_css_class("pill")
+        update_btn.add_css_class("suggested-action")
+        update_btn.set_halign(Gtk.Align.CENTER)
+        update_btn.set_valign(Gtk.Align.CENTER)
+        update_btn.set_tooltip_text("Open GitHub to download the latest version")
+        update_btn.set_visible(False)
+        update_row = Gtk.Box(spacing=6)
+        update_row.set_valign(Gtk.Align.CENTER)
+        update_icon = Gtk.Image.new_from_icon_name(
+            "software-update-available-symbolic"
+        )
+        update_icon.set_pixel_size(14)
+        update_label = Gtk.Label(label="Update available")
+        update_row.append(update_icon)
+        update_row.append(update_label)
+        update_btn.set_child(update_row)
+        update_btn.connect(
+            "clicked", lambda *_: on_details_link(None, ROSARK_GITHUB_URL)
+        )
+        content.append(update_btn)
 
         debug_badge = Gtk.Label(label="Debug Mode")
         debug_badge.add_css_class("pill")
@@ -34176,23 +34276,6 @@ class MainWindow(Adw.ApplicationWindow):
         details.set_justify(Gtk.Justification.CENTER)
         details.set_max_width_chars(42)
 
-        def on_details_link(_label, uri):
-            target = str(uri or "")
-            if target.startswith(("http://", "https://")):
-                try:
-                    Gio.AppInfo.launch_default_for_uri(target, None)
-                except (GLib.Error, AttributeError, TypeError):
-                    try:
-                        subprocess.Popen(
-                            ["xdg-open", target],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            start_new_session=True,
-                        )
-                    except OSError:
-                        pass
-            return True
-
         details.connect("activate-link", on_details_link)
         content.append(details)
 
@@ -34203,7 +34286,35 @@ class MainWindow(Adw.ApplicationWindow):
         close_btn.connect("clicked", lambda *_: about.close())
         content.append(close_btn)
 
-        state = {"count": 0, "last": 0.0}
+        state = {"count": 0, "last": 0.0, "closed": False}
+        try:
+            about.connect(
+                "closed", lambda *_a: state.__setitem__("closed", True)
+            )
+        except (AttributeError, TypeError):
+            pass
+
+        def fetch_update_version():
+            try:
+                return fetch_latest_github_version()
+            except Exception:  # noqa: BLE001
+                return ""
+
+        def show_update_if_newer(remote_version):
+            if state.get("closed"):
+                return False
+            if is_newer_remote_version(remote_version):
+                latest = str(remote_version).strip().lstrip("vV")
+                update_label.set_text(f"Update available · v{latest}")
+                update_btn.set_tooltip_text(
+                    f"Open GitHub to get Rosark {latest}"
+                )
+                update_btn.set_visible(True)
+            else:
+                update_btn.set_visible(False)
+            return False
+
+        self._run_async(fetch_update_version, show_update_if_newer)
 
         def on_version_pressed(_gesture, _pressed, _x, _y):
             now = time.monotonic()

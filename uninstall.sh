@@ -19,6 +19,7 @@ remove_path() {
 for f in "$BIN/rosark" "$BIN/rosark-gtk" "$BIN/rosark-tray"; do
   remove_path "$f"
 done
+remove_path "$DATA/VERSION"
 remove_path "$DATA/vrm-viewer"
 remove_path "$DATA/rosark-tray.png"
 rmdir "$DATA" 2>/dev/null || true
