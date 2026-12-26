@@ -1915,10 +1915,11 @@ function syncSpout2Config() {
     spout2Enabled = nextSpout2Enabled;
     lastSpout2OutputNotified = spout2Enabled;
     spout2OutputGeneration += 1;
-    // The offscreen renderer feeds Spout2 as well as the in-chat stage. Make
-    // it hide the brand empty state first and acknowledge before any frame is
-    // handed to the Spout2/PipeWire pipeline, so the logo never leaks out.
-    spout2CaptureReady = mode !== "offscreen";
+    // The renderer shares its live stage with Spout2. Make it hide the
+    // conversation, hold line and brand empty state first, and acknowledge
+    // before any frame is handed to the Spout2/PipeWire pipeline, so none of
+    // that chrome leaks into the published stream.
+    spout2CaptureReady = !spout2Enabled;
     sendToRenderer(
       "avatar:spout2-output",
       spout2Enabled,
@@ -1935,10 +1936,10 @@ function syncSpout2Config() {
   }
   if (mode === "offscreen") {
     // Frames are fed from the offscreen paint handler once the renderer has
-    // confirmed the brand empty state is hidden.
+    // confirmed the shared chat chrome is hidden.
     return;
   }
-  if (windowResizeActive) return;
+  if (!spout2CaptureReady || windowResizeActive) return;
   if (avatarXid && avatarXid !== "0") {
     spout2StartWindow(avatarXid);
   }
@@ -2508,8 +2509,7 @@ function createWindow() {
         frameConnected &&
         frameSocket &&
         frameSocket.writable;
-      const needSpout2Frame =
-        spout2Enabled && (mode !== "offscreen" || spout2CaptureReady);
+      const needSpout2Frame = spout2Enabled && spout2CaptureReady;
       if (!needFrame && !needSpout2Frame) return;
       lastFrameAt = now;
       try {
@@ -2728,10 +2728,8 @@ function createWindow() {
   }, 2000);
 
   win.webContents.on("did-finish-load", () => {
-    if (mode === "offscreen") {
-      sendStatus({ type: "ready" });
-      spout2CaptureReady = false;
-    }
+    if (mode === "offscreen") sendStatus({ type: "ready" });
+    spout2CaptureReady = false;
     lastSpout2OutputNotified = null;
     try {
       syncSpout2Config();
@@ -6172,10 +6170,16 @@ ipcMain.on("avatar:pin", (_event, enabled) => {
 ipcMain.handle("avatar:mode", () => mode);
 
 ipcMain.on("avatar:spout2-output-ready", (_event, active, generation) => {
-  if (mode !== "offscreen") return;
   if (!spout2Enabled || !active) return;
   if ((Number(generation) || 0) !== spout2OutputGeneration) return;
   spout2CaptureReady = true;
+  if (mode !== "offscreen") {
+    try {
+      syncSpout2Config();
+    } catch {
+      /* config unavailable right now */
+    }
+  }
 });
 
 // Expose the current Spout2/PipeWire output state so the GTK settings page can

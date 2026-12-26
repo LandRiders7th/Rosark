@@ -114,6 +114,9 @@ window.avatarAPI?.onSpout2Output?.((active, generation) => {
   spout2OutputActive = Boolean(active);
   document.body.classList.toggle("spout2-output", spout2OutputActive);
   updateChatEmptyState();
+  // In the desktop window hiding the chatbar also changes the effective
+  // chatbox visibility reported back to the GTK host.
+  notifyChatboxVisibility();
   let acknowledged = false;
   const acknowledge = () => {
     if (acknowledged) return;
@@ -131,8 +134,8 @@ window.avatarAPI?.onSpout2Output?.((active, generation) => {
     acknowledge();
     return;
   }
-  // Let the compositor paint at least one frame without the brand empty
-  // state before Spout2/PipeWire capture is allowed to start.
+  // Let the compositor paint at least one frame without the shared chat
+  // chrome before Spout2/PipeWire capture is allowed to start.
   requestAnimationFrame(() => requestAnimationFrame(acknowledge));
   setTimeout(acknowledge, 150);
 });
@@ -5548,9 +5551,10 @@ function clearChatlog() {
 
 function updateChatEmptyState() {
   if (!chatEmpty) return;
-  // The brand empty state belongs to the in-chat stage only. It must never
-  // appear in previews, the desktop avatar window, or Spout2/PipeWire frames
-  // (the same renderer feeds Spout2 when its output is active).
+  // The brand empty state and conversation chrome belong to interactive
+  // stages only. They must never appear in previews, the desktop avatar
+  // window's Spout2 output, or Spout2/PipeWire frames (the same renderer
+  // feeds Spout2 when its output is active).
   const inChat =
     !PREVIEW &&
     !spout2OutputActive &&

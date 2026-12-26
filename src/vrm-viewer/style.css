@@ -365,6 +365,13 @@ body.spout2-output .chat-empty {
   display: none !important;
 }
 
+/* Spout2/PipeWire output shares the renderer with the live avatar stage, but
+   the published stream is avatar-only. Keep the entire transcript, hold line,
+   toolbar and chat composer out of the captured frames. */
+body.spout2-output .chatbar {
+  display: none !important;
+}
+
 :root {
   --bubble-user: rgba(53, 132, 228, 0.60);
   --bubble-user-fg: #f2f2f2;
