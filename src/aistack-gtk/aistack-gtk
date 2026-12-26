@@ -2104,8 +2104,10 @@ window.compact .sessions-toolbar button {
     padding-right: 3px;
 }
 .sessions-toolbar button {
-    padding-left: 6px;
-    padding-right: 6px;
+    min-width: 24px;
+    min-height: 24px;
+    padding-left: 4px;
+    padding-right: 4px;
 }
 /* Right-click context menu on a session row. The colors come from the
    active theme so the menu matches the settings tab and the in-chat view. */
@@ -2132,6 +2134,9 @@ window.compact .sessions-toolbar button {
 }
 .session-folder-header {
     border-radius: 8px;
+}
+.session-folder-header:hover {
+    background-color: alpha(currentColor, 0.08);
 }
 .session-folder-header.folder-drop-hover {
     background-color: alpha(@accent_color, 0.24);
@@ -11524,63 +11529,21 @@ class SessionSource(Gtk.Box):
         self._chat_rows = {}
         self._groups = {}
         self._custom_folders = set()
+        self._collapsed_folders = set()
+        self._folder_rows = {}
+        self._folder_headers = {}
         self._current = None
+        self._on_state_changed = None
         # One shared context menu for every row instead of one popover per
         # row, so a long session list stays light. The row it acts on is
         # remembered in _context_row.
         self._context_row = None
         self._context_menu = self._build_context_menu()
 
-        bar = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=8, margin_end=8)
-        bar.add_css_class("session-source-bar")
-
-        def action_button(icon_name, text, tooltip, css_class=None):
-            button = Gtk.Button.new_from_icon_name(icon_name)
-            if css_class:
-                button.add_css_class(css_class)
-            button.set_tooltip_text(tooltip)
-            return button
-
-        # Load the selected session into Chat first on the left; the other
-        # session actions follow it.
-        self.continue_btn = action_button(
-            "go-next-symbolic",
-            "Continue",
-            "Load this session into Chat",
-            css_class="suggested-action",
-        )
-        self.continue_btn.set_sensitive(False)
-        self.continue_btn.connect("clicked", self._continue)
-        bar.append(self.continue_btn)
-        self.rename_btn = action_button(
-            "document-edit-symbolic",
-            "Rename",
-            "Rename the selected session",
-            css_class="flat",
-        )
-        self.rename_btn.set_sensitive(False)
-        self.rename_btn.connect("clicked", self._rename_current)
-        bar.append(self.rename_btn)
-        refresh = Gtk.Button(icon_name="view-refresh-symbolic")
-        refresh.set_tooltip_text("Refresh sessions")
-        refresh.add_css_class("flat")
-        refresh.connect("clicked", lambda *_: self.refresh())
-        bar.append(refresh)
-        label = Gtk.Label(label=title, xalign=0)
-        label.add_css_class("heading")
-        label.set_hexpand(True)
-        # Let the title ellipsize so the toolbar still fits narrow phone widths.
-        label.set_ellipsize(Pango.EllipsizeMode.END)
-        # Phone-sized windows start with the icon-only toolbar; the heading and
-        # action labels return as soon as the source gets enough width.
-        label.set_visible(False)
-        self._title_label = label
-        bar.append(label)
-        self.append(bar)
-
         self.listbox = Gtk.ListBox()
         self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.listbox.connect("row-selected", self._on_selected)
+        self.listbox.connect("row-activated", self._on_row_activated)
         list_right = Gtk.GestureClick()
         list_right.set_button(3)
         list_right.connect("pressed", self._on_listbox_right_click)
@@ -11712,6 +11675,21 @@ class SessionSource(Gtk.Box):
         """Sessions are a single full-width list with no preview pane."""
         return False
 
+    def _notify_state_changed(self):
+        callback = getattr(self, "_on_state_changed", None)
+        if callable(callback):
+            try:
+                callback(self)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def action_state(self):
+        """Return (can_continue, can_rename) for the shared toolbar."""
+        if not self._current:
+            return False, False
+        _chat, messages = self._current
+        return bool(messages), True
+
     def refresh(self):
         auto_groups = self._collector()
         custom = session_custom_folders(self._cfg)
@@ -11727,7 +11705,10 @@ class SessionSource(Gtk.Box):
             if not groups[folder] and folder not in self._custom_folders:
                 del groups[folder]
         self._groups = groups
+        self._collapsed_folders &= set(groups)
         self._chat_rows = {}
+        self._folder_rows = {}
+        self._folder_headers = {}
         self._context_row = None
         while self.listbox.get_first_child() is not None:
             self.listbox.remove(self.listbox.get_first_child())
@@ -11738,27 +11719,75 @@ class SessionSource(Gtk.Box):
                 key=lambda item: item.get("updated") or 0,
                 reverse=True,
             )
+            rows = self._folder_rows.setdefault(folder, [])
             for chat in chats:
                 row = self._make_chat_row(chat)
                 self._chat_rows[row] = chat
                 self.listbox.append(row)
+                rows.append(row)
+            self._apply_folder_collapsed(folder)
         self._current = None
-        self.continue_btn.set_sensitive(False)
-        if hasattr(self, "rename_btn"):
-            self.rename_btn.set_sensitive(False)
+        self._notify_state_changed()
         if self._on_preview:
             self._on_preview(None, [])
+
+    def _folder_header_toggle(self, folder):
+        folder = str(folder or "")
+        if folder in self._collapsed_folders:
+            self._collapsed_folders.discard(folder)
+        else:
+            self._collapsed_folders.add(folder)
+        self._apply_folder_collapsed(folder)
+
+    def _apply_folder_collapsed(self, folder):
+        collapsed = folder in self._collapsed_folders
+        for row in self._folder_rows.get(folder, []):
+            row.set_visible(not collapsed)
+        entry = self._folder_headers.get(folder)
+        if entry is not None:
+            header, icon = entry
+            try:
+                icon.set_from_icon_name(
+                    "pan-end-symbolic" if collapsed else "pan-down-symbolic"
+                )
+            except (AttributeError, TypeError):
+                pass
+            try:
+                header.set_tooltip_text(
+                    "Click to expand this folder"
+                    if collapsed
+                    else "Click to collapse this folder"
+                )
+            except (AttributeError, TypeError):
+                pass
+
+    def _on_row_activated(self, _listbox, row):
+        folder = getattr(row, "_folder_name", None)
+        if folder is not None:
+            self._folder_header_toggle(folder)
 
     def _append_folder_header(self, folder):
         header = Gtk.ListBoxRow()
         header.set_selectable(False)
-        header.set_activatable(False)
+        header.set_activatable(True)
+        header._folder_name = folder
         header.add_css_class("session-folder-header")
+        try:
+            header.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        except Exception:  # noqa: BLE001
+            pass
         box = Gtk.Box(spacing=4)
         box.set_margin_top(6)
         box.set_margin_bottom(2)
         box.set_margin_start(8)
         box.set_margin_end(6)
+        icon = Gtk.Image.new_from_icon_name(
+            "pan-end-symbolic"
+            if folder in self._collapsed_folders
+            else "pan-down-symbolic"
+        )
+        icon.set_valign(Gtk.Align.CENTER)
+        box.append(icon)
         label = Gtk.Label(label=folder, xalign=0)
         label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         label.add_css_class("dim")
@@ -11770,6 +11799,8 @@ class SessionSource(Gtk.Box):
             except (AttributeError, TypeError):
                 pass
         header.set_child(box)
+        self._folder_headers[folder] = (header, icon)
+        self._folder_rows.setdefault(folder, [])
         self._add_folder_drop_target(header, folder)
         header_click = Gtk.GestureClick()
         header_click.set_button(3)
@@ -11932,9 +11963,7 @@ class SessionSource(Gtk.Box):
             self.listbox.select_row(row)
         messages = self._transcript(chat["id"])[-250:]
         self._current = (chat, messages)
-        self.continue_btn.set_sensitive(bool(messages))
-        if hasattr(self, "rename_btn"):
-            self.rename_btn.set_sensitive(True)
+        self._notify_state_changed()
         self._continue(None)
 
     def _rename_row(self, row):
@@ -11986,9 +12015,7 @@ class SessionSource(Gtk.Box):
             if ok:
                 self.refresh()
                 self._current = None
-                self.continue_btn.set_sensitive(False)
-                if hasattr(self, "rename_btn"):
-                    self.rename_btn.set_sensitive(False)
+                self._notify_state_changed()
             else:
                 present_responsive_dialog(
                     self.get_root(),
@@ -12034,9 +12061,7 @@ class SessionSource(Gtk.Box):
             return
         messages = self._transcript(chat["id"])[-250:]
         self._current = (chat, messages)
-        self.continue_btn.set_sensitive(bool(messages))
-        if hasattr(self, "rename_btn"):
-            self.rename_btn.set_sensitive(True)
+        self._notify_state_changed()
         if self._on_preview:
             self._on_preview(chat, messages)
 
@@ -12609,8 +12634,8 @@ class SessionsPage(Gtk.Box):
             "GPT4All",
         ]
 
-        # One compact toolbar row: source picker on the left, icon-only
-        # session actions on the right (same single-row pattern as opencode).
+        # One compact toolbar row for the whole Sessions panel: every panel
+        # and source action is icon-only here so no second button row appears.
         toolbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
         toolbar.add_css_class("sessions-toolbar")
         toolbar.set_margin_top(6)
@@ -12618,10 +12643,11 @@ class SessionsPage(Gtk.Box):
         toolbar.set_margin_start(4)
         toolbar.set_margin_end(4)
 
-        def action_button(icon_name, tooltip, callback):
+        def action_button(icon_name, tooltip, callback, css_class="flat"):
             button = Gtk.Button.new_from_icon_name(icon_name)
-            button.add_css_class("flat")
+            button.add_css_class(css_class)
             button.set_tooltip_text(tooltip)
+            button.set_valign(Gtk.Align.CENTER)
             button.connect("clicked", lambda _b: callback())
             return button
 
@@ -12637,6 +12663,19 @@ class SessionsPage(Gtk.Box):
         self.source_dd.connect("notify::selected", self._on_source_selected)
         toolbar.append(self.source_dd)
 
+        self.continue_btn = action_button(
+            "go-next-symbolic", "Load this session into Chat",
+            self._continue_current, css_class="suggested-action")
+        self.continue_btn.set_sensitive(False)
+        toolbar.append(self.continue_btn)
+        self.rename_btn = action_button(
+            "document-edit-symbolic", "Rename the selected session",
+            self._rename_current)
+        self.rename_btn.set_sensitive(False)
+        toolbar.append(self.rename_btn)
+        self.refresh_btn = action_button(
+            "view-refresh-symbolic", "Refresh sessions", self.refresh)
+        toolbar.append(self.refresh_btn)
         toolbar.append(action_button(
             "list-add-symbolic", "New session", self._new_session))
         toolbar.append(action_button(
@@ -12692,14 +12731,50 @@ class SessionsPage(Gtk.Box):
                 on_remove_folder=self.remove_custom_folder
             ),
         }
+        for source in self.sources.values():
+            source._on_state_changed = self._on_source_state_changed
         stack = Gtk.Stack()
-        stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        # Switch sources instantly with no crossfade delay.
+        stack.set_transition_type(Gtk.StackTransitionType.NONE)
         stack.set_hexpand(True)
         stack.set_vexpand(True)
         for name, label in zip(self._source_names, source_labels):
             stack.add_titled(self.sources[name], name, label)
         self.append(stack)
         self.stack = stack
+        self._sync_action_buttons()
+
+    def _active_source(self):
+        try:
+            child = self.stack.get_visible_child()
+        except (AttributeError, TypeError):
+            child = None
+        return child if isinstance(child, SessionSource) else None
+
+    def _on_source_state_changed(self, source):
+        if source is self._active_source():
+            self._sync_action_buttons()
+
+    def _sync_action_buttons(self):
+        source = self._active_source()
+        can_continue, can_rename = (
+            source.action_state() if source is not None else (False, False)
+        )
+        try:
+            self.continue_btn.set_sensitive(bool(can_continue))
+            self.rename_btn.set_sensitive(bool(can_rename))
+        except (AttributeError, TypeError):
+            pass
+
+    def _continue_current(self):
+        source = self._active_source()
+        if source is not None:
+            source._continue(None)
+
+    def _rename_current(self):
+        source = self._active_source()
+        if source is not None:
+            source._rename_current(None)
 
     def update_responsive_layout(self):
         """Re-evaluate each source's split orientation from its real width."""
@@ -12719,7 +12794,9 @@ class SessionsPage(Gtk.Box):
         if 0 <= index < len(self._source_names):
             name = self._source_names[index]
             self.stack.set_visible_child_name(name)
-            self.sources[name].refresh()
+            # Sources are already populated; switch visibly right away and
+            # leave re-collection to the explicit refresh button.
+            self._sync_action_buttons()
 
     def refresh(self):
         if self._on_preview:
@@ -12727,12 +12804,14 @@ class SessionsPage(Gtk.Box):
         child = self.stack.get_visible_child()
         if isinstance(child, SessionSource):
             child.refresh()
+        self._sync_action_buttons()
 
     def _refresh_all_sources(self):
         if self._on_preview:
             self._on_preview(None, [])
         for source in self.sources.values():
             source.refresh()
+        self._sync_action_buttons()
 
     def _add_folder(self):
         entry = Gtk.Entry()
@@ -16521,18 +16600,17 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_sessions_sidebar_changed(self, *_args):
         self._sync_session_toggle()
+        # The list is already populated, so opening the panel is instant.
+        # Refreshes happen explicitly via the toolbar refresh button and after
+        # session mutations.
         if (
             hasattr(self, "sessions_split")
-            and self.sessions_split.get_show_sidebar()
-            and hasattr(self, "sessions_page")
+            and not self.sessions_split.get_show_sidebar()
         ):
-            self.sessions_page.refresh()
-        elif hasattr(self, "sessions_split") and not self.sessions_split.get_show_sidebar():
             self._clear_session_preview()
 
     def _set_sessions_panel_visible(self, visible):
         visible = bool(visible)
-        changed = False
         if hasattr(self, "sessions_split"):
             changed = bool(self.sessions_split.get_show_sidebar()) != visible
             if changed:
@@ -16540,9 +16618,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_session_toggle()
         if visible:
             self._apply_sessions_panel_width()
-            if not changed and hasattr(self, "sessions_page"):
-                self.sessions_page.refresh()
-        if not visible:
+        else:
             self._clear_session_preview()
 
     def _toggle_sessions_panel(self):
@@ -33693,6 +33769,11 @@ class MainWindow(Adw.ApplicationWindow):
     def continue_session(self, chat, messages):
         """Load a stored session into the Chat tab so it can be continued."""
         self.new_chat()
+        # Close the panel and show Chat immediately; build the transcript
+        # after the panel is already gone so loading never feels delayed.
+        self.view_stack.set_visible_child_name("chat")
+        if hasattr(self, "sessions_split"):
+            self._set_sessions_panel_visible(False)
         self._clear_chat_box()
         clear_shared_chat()
         self._seen_shared_ids = set()
@@ -33737,9 +33818,6 @@ class MainWindow(Adw.ApplicationWindow):
                     selected = index
                     break
         self.model_dd.set_selected(selected)
-        self.view_stack.set_visible_child_name("chat")
-        if hasattr(self, "sessions_split"):
-            self._set_sessions_panel_visible(False)
         self._set_chat_status(
             f"Continued from {chat.get('source', 'session')} · {chat.get('title', '')}"
         )
