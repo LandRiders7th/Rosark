@@ -51,6 +51,15 @@ Or install menu entries and command symlinks into `~/.local`:
 ./uninstall.sh        # removes the links/files, keeps your settings
 ```
 
+## Install from the AUR
+
+Rosark is also available on the Arch User Repository as `rosark`:
+
+```bash
+yay -S rosark
+# or: paru -S rosark
+```
+
 ## Configuration
 
 Settings live in `~/.config/rosark/` (`config.json`, `avatar-chat.json`,
