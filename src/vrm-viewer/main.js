@@ -325,6 +325,216 @@ function readJsonCached(file, fallback) {
   }
 }
 
+function estimateTextTokens(value) {
+  const text = String(value ?? "");
+  return Math.max(1, Math.ceil(text.length / 4));
+}
+
+function estimateContentTokens(content) {
+  if (Array.isArray(content)) {
+    let total = 0;
+    for (const part of content) {
+      if (part && typeof part === "object") {
+        const kind = String(part.type || "");
+        if (kind === "image_url" || kind === "image" || part.image_url) {
+          total += 512;
+        } else if ("text" in part) {
+          total += estimateTextTokens(part.text);
+        } else {
+          total += estimateTextTokens(JSON.stringify(part));
+        }
+      } else if (part != null) {
+        total += estimateTextTokens(part);
+      }
+    }
+    return total;
+  }
+  if (content && typeof content === "object") {
+    if (content.image_url || ["image_url", "image"].includes(String(content.type || ""))) {
+      return 512;
+    }
+    if ("text" in content) return estimateTextTokens(content.text);
+  }
+  return estimateTextTokens(content);
+}
+
+function estimateMessagesTokens(messages) {
+  let total = 0;
+  for (const item of messages || []) {
+    if (!item || typeof item !== "object") continue;
+    total += 4 + estimateContentTokens(item.content);
+    if (item.tool_calls) total += estimateTextTokens(JSON.stringify(item.tool_calls));
+    if (item.name) total += estimateTextTokens(item.name);
+  }
+  return total;
+}
+
+function compactSchemaForModel(schema, depth = 0) {
+  if (!schema || typeof schema !== "object") {
+    return { type: "object", properties: {} };
+  }
+  if (depth > 6) return { type: "object" };
+  const out = {};
+  if (schema.$ref) out.$ref = String(schema.$ref);
+  for (const key of [
+    "type", "format", "enum", "const", "nullable",
+    "minimum", "maximum", "minItems", "maxItems",
+  ]) {
+    if (key in schema) out[key] = schema[key];
+  }
+  if (typeof schema.description === "string" && schema.description.trim()) {
+    out.description = schema.description.trim().slice(0, 160);
+  }
+  if (schema.properties && typeof schema.properties === "object") {
+    const props = {};
+    let index = 0;
+    for (const [key, value] of Object.entries(schema.properties)) {
+      if (index >= 48) break;
+      props[String(key)] = compactSchemaForModel(value, depth + 1);
+      index += 1;
+    }
+    out.properties = props;
+  }
+  if (Array.isArray(schema.required)) {
+    out.required = schema.required.map((key) => String(key));
+  }
+  if (schema.items) out.items = compactSchemaForModel(schema.items, depth + 1);
+  for (const comb of ["anyOf", "oneOf", "allOf"]) {
+    if (Array.isArray(schema[comb])) {
+      out[comb] = schema[comb].slice(0, 8).map((item) => compactSchemaForModel(item, depth + 1));
+    }
+  }
+  if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+    out.additionalProperties = compactSchemaForModel(schema.additionalProperties, depth + 1);
+  }
+  for (const defsKey of ["$defs", "definitions"]) {
+    if (schema[defsKey] && typeof schema[defsKey] === "object") {
+      const defs = {};
+      let index = 0;
+      for (const [key, value] of Object.entries(schema[defsKey])) {
+        if (index >= 32) break;
+        defs[String(key)] = compactSchemaForModel(value, depth + 1);
+        index += 1;
+      }
+      out[defsKey] = defs;
+    }
+  }
+  if (!out.type && !out.anyOf && !out.oneOf && !out.$ref) out.type = "object";
+  if (out.type === "object" && !out.properties) out.properties = {};
+  return out;
+}
+
+function compactToolDefinition(definition) {
+  if (!definition || typeof definition !== "object" || !definition.function) {
+    return definition;
+  }
+  const fn = definition.function;
+  return {
+    type: "function",
+    function: {
+      name: String(fn.name || ""),
+      description: String(fn.description || "").trim().slice(0, 200),
+      parameters: compactSchemaForModel(fn.parameters || { type: "object", properties: {} }),
+    },
+  };
+}
+
+function selectViewerToolDefinitions(definitions, query, budgetTokens) {
+  const compacted = (Array.isArray(definitions) ? definitions : [])
+    .filter((item) => item && item.function && item.function.name)
+    .map((item) => ({
+      definition: compactToolDefinition(item),
+      name: String(item.function.name || ""),
+      description: String(item.function.description || ""),
+    }));
+  if (!compacted.length) return [];
+  const queryTokens = new Set(
+    String(query || "").toLowerCase().split(/[^a-z0-9_]+/).filter((t) => t.length >= 2)
+  );
+  const scored = compacted.map((item, index) => {
+    if (!item.name.startsWith("mcp__")) return { score: 100, index, item };
+    const hay = `${item.name} ${item.description}`.toLowerCase();
+    let score = 0;
+    for (const token of queryTokens) {
+      if (hay.includes(token)) score += 2;
+    }
+    return { score, index, item };
+  });
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  const selected = [];
+  let used = 0;
+  let mcpAdded = 0;
+  // Always keep built-in tools; spend the remaining tool budget on matching MCP tools.
+  for (const row of scored) {
+    const cost = estimateTextTokens(JSON.stringify(row.item.definition));
+    const isMcp = row.item.name.startsWith("mcp__");
+    if (!isMcp) {
+      selected.push({ ...row, cost });
+      used += cost;
+      continue;
+    }
+    if (mcpAdded >= 8) continue;
+    if (row.score <= 0 && selected.some((it) => !it.name.startsWith("mcp__"))) {
+      continue;
+    }
+    if (used + cost > budgetTokens) continue;
+    selected.push({ ...row, cost });
+    used += cost;
+    mcpAdded += 1;
+  }
+  return selected
+    .sort((a, b) => a.index - b.index)
+    .map((row) => row.item.definition);
+}
+
+function trimViewerMessages(messages, budgetTokens) {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const budget = Math.max(512, Math.floor(Number(budgetTokens) || 0));
+  if (estimateMessagesTokens(list) <= budget || list.length <= 2) return list;
+  const system = list.length && list[0]?.role === "system" ? list[0] : null;
+  let rest = system ? list.slice(1) : list.slice();
+  // Keep the latest user turn and the most recent conversation tail.
+  let lastUser = -1;
+  for (let i = rest.length - 1; i >= 0; i -= 1) {
+    if (rest[i]?.role === "user") { lastUser = i; break; }
+  }
+  const minimumStart = Math.max(0, lastUser);
+  let start = 0;
+  while (
+    system &&
+    start < minimumStart &&
+    estimateMessagesTokens([system, ...rest.slice(start)]) > budget
+  ) {
+    start += 1;
+  }
+  if (start > 0) rest = rest.slice(start);
+  let result = system ? [system, ...rest] : rest;
+  // If still too large, clip older interior messages but never the newest turn.
+  if (estimateMessagesTokens(result) > budget) {
+    const newest = result.length - 1;
+    result = result.map((item, index) => {
+      if (index <= (system ? 0 : -1) || index === newest) return item;
+      const text = typeof item.content === "string" ? item.content : "";
+      if (text.length > 1600) {
+        return { ...item, content: text.slice(0, 1400) + "…" };
+      }
+      return item;
+    });
+  }
+  if (estimateMessagesTokens(result) > budget && system) {
+    const others = estimateMessagesTokens(result.slice(1));
+    const availableChars = Math.max(256, (budget - others) * 4);
+    const sysText = String(system.content || "");
+    if (sysText.length > availableChars) {
+      result[0] = {
+        ...system,
+        content: sysText.slice(-availableChars),
+      };
+    }
+  }
+  return result;
+}
+
 function readKey(file) {
   try {
     return fs.readFileSync(file, "utf8").trim();
@@ -3195,17 +3405,12 @@ const AGENT_NATIVE_TOOL_SPEC =
   "you ran a tool until you receive its result. Keep final answers short " +
   "unless the user asks for detail.";
 const BUILD_MODE_PROMPT =
-  "Build mode is active in this existing conversation. Work like a capable " +
-  "coding agent: inspect the relevant files and project state before " +
-  "changing anything, plan briefly, then make focused edits and run the " +
-  "commands or tests needed to verify your work. Use the available tools " +
-  "proactively and keep going through multi-step tasks until the request is " +
-  "actually complete. Prefer editing existing files over rewriting them " +
-  "from scratch, preserve unrelated user changes, call MCP tools first when " +
-  "one fits, and show images in the chat when an image helps or when a tool " +
-  "returns one. Report concisely what changed and what was verified; never " +
-  "claim a command or change succeeded without tool output. Keep using the " +
-  "same conversation history and do not reset context when build mode is on.";
+  "Build mode is active in this conversation. Inspect relevant files and " +
+  "state, plan briefly, make focused edits, and run needed checks. Use " +
+  "available tools, prefer editing over rewriting, preserve unrelated " +
+  "changes, try fitting MCP tools first, and show helpful images. Report " +
+  "concisely what changed and was verified; never claim success without " +
+  "tool output. Keep the same conversation history until the task is done.";
 
 const AGENT_TOOL_FENCE_LANGS = new Set([
   "tool",
@@ -5309,6 +5514,24 @@ async function avatarChat(event, messages) {
     };
   }
 
+  const configuredMaxTokens = Math.max(
+    256,
+    Number(cfg.max_tokens ?? 8192) || 8192
+  );
+  const contextWindow = Math.max(
+    2048,
+    Math.floor(Number(cfg.tuning?.context || 0) || 8192)
+  );
+  const outputReserve = Math.max(
+    512,
+    Math.min(
+      configuredMaxTokens,
+      Math.floor(contextWindow * 0.25),
+      Math.max(256, contextWindow - 512)
+    )
+  );
+  const inputBudget = Math.max(1024, contextWindow - outputReserve - 128);
+
   const lastFiles =
     last && last.role === "user" && Array.isArray(last.files)
       ? last.files
@@ -5388,61 +5611,79 @@ async function avatarChat(event, messages) {
   // direction, lighting, expressions and gaze are always available. These
   // directives cost few tokens but make responses feel natural and embodied.
   if (avatarEnabled) systemParts.push(
-    "Body language: describe physical movement as short roleplay phrases " +
-      "in **double asterisks** or [square brackets] inside your reply, for " +
-      "example **waves hello**, **tilts head**, [crosses arms] or " +
-      "**shifts weight and looks down**. Keep them brief so the avatar can " +
-      "act them out. The user curates a Movement library; when an action or " +
-      "expression matches a library name or tag, trigger it explicitly with " +
-      "a single [[movement:NAME]] line (hidden from the transcript). " +
-      "Camera: you can direct the shot with [[camera:push in]], " +
-      "[[camera:pull back]], [[camera:zoom in]], [[camera:zoom out]], " +
-      "[[camera:close-up]], [[camera:full body]], " +
-      "[[camera:orbit left]], [[camera:orbit right]], " +
-      "[[camera:orbit up]], [[camera:orbit down]], " +
-      "[[camera:pan left]], [[camera:pan right]], [[camera:pan up]], " +
-      "[[camera:pan down]], [[camera:look up]], " +
-      "[[camera:look down]], [[camera:aim face]], [[camera:aim chest]], " +
-      "[[camera:aim hips]], [[camera:aim feet]], [[camera:aim hands]], " +
-      "[[camera:profile]] or [[camera:reset]]. " +
-      "Lighting follows the background automatically, and you can tint it " +
-      "with [[light:warm]], [[light:cool]], [[light:candle]], " +
-      "[[light:moonlight]], [[light:studio]], [[light:neon]], " +
-      "[[light:sunset]] or [[light:reset]]. Face and eyes: control your " +
-      "avatar's expression with [[face:happy]], [[face:sad]], " +
-      "[[face:angry]], [[face:surprised]], [[face:relaxed]], [[face:wink]] " +
-      "or [[face:neutral]], and direct your gaze with [[eyes:left]], " +
-      "[[eyes:right]], [[eyes:up]], [[eyes:down]] or [[eyes:center]]. " +
-      "These directives are hidden from the transcript; otherwise your " +
-      "face and eyes follow the emotional mood of your reply."
+    "Avatar directives (hidden from transcript; use when relevant): " +
+      "short body language in **...** or [...]; library actions as " +
+      "[[movement:NAME]]; camera [[camera:push in|pull back|zoom in|zoom out|" +
+      "close-up|full body|orbit left|orbit right|orbit up|orbit down|pan left|" +
+      "pan right|pan up|pan down|look up|look down|aim face|aim chest|aim hips|" +
+      "aim feet|aim hands|profile|reset]]; light [[light:warm|cool|candle|" +
+      "moonlight|studio|neon|sunset|reset]]; face [[face:happy|sad|angry|" +
+      "surprised|relaxed|wink|neutral]]; eyes [[eyes:left|right|up|down|center]]. " +
+      "Lighting follows the background unless tinted. Use the movement library " +
+      "when an action matches a name or tag."
   );
   if (avatarEnabled) {
     const allowNsfw = Boolean(cfg.avatar_allow_nsfw);
+    const queryTokens = new Set(
+      String(last?.content || "")
+        .toLowerCase()
+        .split(/[^a-z0-9_]+/)
+        .filter((token) => token.length >= 2)
+    );
     const movementEntries = (Array.isArray(cfg.custom_actions) ? cfg.custom_actions : [])
       .filter((item) => item && typeof item === "object" && item.name)
       .filter((item) => allowNsfw || !item.nsfw)
-      // Keep the prompt small: only the most useful entries are listed.
-      .slice(0, 40)
       .map((item) => {
+        const name = String(item.name).replace(/-/g, " ");
         const tags = String(item.tags || "").trim();
         const phrases = Array.isArray(item.patterns)
           ? item.patterns.filter(Boolean).slice(0, 4)
           : [];
-        const bits = [String(item.name).replace(/-/g, " ")];
+        const hay = `${name} ${tags} ${phrases.join(" ")}`.toLowerCase();
+        let score = 0;
+        for (const token of queryTokens) if (hay.includes(token)) score += 1;
+        const bits = [name];
         if (tags) bits.push(`tags: ${tags}`);
         if (phrases.length) bits.push(phrases.join(", "));
-        return bits.join(" · ");
-      });
+        return { score, text: bits.join(" · ") };
+      })
+      .filter((item) => item.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 8)
+      .map((item) => item.text);
     if (movementEntries.length) {
       systemParts.push(
-        "Movement library (play one by writing its exact name or a tag inside " +
-          "**...** action text, or by ending a line with [[movement:NAME]]): " +
+        "Movement library (play with its exact name/tag in **...** action text " +
+          "or [[movement:NAME]]): " +
           movementEntries.join("; ") +
           "."
       );
     }
   }
-  const wardrobe = avatarEnabled ? avatarLibraryPrompt(cfg) : "";
+  let wardrobe = "";
+  if (avatarEnabled) {
+    const wardrobeEntries = listAvatarModels(cfg);
+    const queryLow = String(last?.content || "").toLowerCase();
+    const wardrobeIntent =
+      /\b(outfit|clothes|cloths|clothing|dress|wear|wearing|undress|naked|nude|avatar|vrm|appearance|costume|cosplay|pajama|bikini|lingerie|shirt|skirt|pants|shoes|hat)\b/i.test(
+        queryLow
+      ) ||
+      wardrobeEntries.some((entry) => {
+        const text = `${entry.label || ""} ${entry.tags || ""} ${entry.group || ""}`
+          .toLowerCase()
+          .trim();
+        if (!text) return false;
+        if (text.length >= 4 && queryLow.includes(text)) return true;
+        return text
+          .split(/[^a-z0-9]+/)
+          .some((token) => token.length >= 3 && queryLow.includes(token));
+      });
+    if (wardrobeEntries.length) {
+      wardrobe = wardrobeIntent
+        ? avatarLibraryPrompt(cfg)
+        : "Avatar wardrobe is available if the user asks to change outfit, appearance, or VRM; use the exact label in [[avatar:...]] only when accepting such a request.";
+    }
+  }
   if (wardrobe) systemParts.push(wardrobe);
   if (cfg.build_mode) systemParts.push(BUILD_MODE_PROMPT);
   const appearanceProfiles = Array.isArray(cfg.appearance_profiles)
@@ -5451,56 +5692,86 @@ async function avatarChat(event, messages) {
       )
     : [];
   if (appearanceProfiles.length) {
-    const lines = [
-      "Appearance profile themes are available. Each profile changes the " +
-        "program's visual theme, backgrounds, decorative frame, bubbles, text " +
-        "and/or lighting for a mood, roleplay scene or place:",
-    ];
-    const activeId = String(cfg.appearance_active_profile || "").trim();
-    const activeProfile = appearanceProfiles.find(
-      (item) => String(item.id || "") === activeId
-    );
-    if (activeProfile) {
-      lines.push(
-        `Currently active appearance profile: ${String(activeProfile.label || "Profile").trim()}.`
+    const queryLow = String(last?.content || "").toLowerCase();
+    const appearanceIntent =
+      /\b(theme|appearance profile|background|scene|scenery|place|mood|style|profile|lighting|winter|summer|autumn|spring|snow|forest|cybercore|neon)\b|\bchange (?:the )?look\b|\bchange (?:your )?appearance\b/i.test(
+        queryLow
+      ) ||
+      appearanceProfiles.some((profile) => {
+        const text = `${profile.label || ""} ${profile.tags || ""} ${profile.description || ""}`.toLowerCase();
+        return text
+          .split(/[^a-z0-9]+/)
+          .some((token) => token.length >= 3 && queryLow.includes(token));
+      });
+    if (!appearanceIntent) {
+      systemParts.push(
+        "Appearance profiles are available if the user asks to change the theme, look, scene, or background; use [[appearance:EXACT LABEL]] only when changing it."
       );
+    } else {
+      const lines = [
+        "Appearance profile themes are available. Each profile changes the " +
+          "program's visual theme, backgrounds, decorative frame, bubbles, text " +
+          "and/or lighting for a mood, roleplay scene or place:",
+      ];
+      const activeId = String(cfg.appearance_active_profile || "").trim();
+      const activeProfile = appearanceProfiles.find(
+        (item) => String(item.id || "") === activeId
+      );
+      if (activeProfile) {
+        lines.push(
+          `Currently active appearance profile: ${String(activeProfile.label || "Profile").trim()}.`
+        );
+      }
+      for (const profile of appearanceProfiles.slice(0, 40)) {
+        const bits = [String(profile.label || "Profile").trim()];
+        if (String(profile.tags || "").trim()) bits.push(`tags: ${String(profile.tags).trim()}`);
+        if (String(profile.description || "").trim()) bits.push(String(profile.description).trim());
+        lines.push("- " + bits.join(" · "));
+      }
+      if (appearanceProfiles.length > 40) {
+        lines.push(`- …and ${appearanceProfiles.length - 40} more profiles`);
+      }
+      lines.push(
+        "When the user asks to change the available theme/appearance, or when " +
+          "the roleplay scene moves to a place or atmosphere where a profile is " +
+          "best suited, choose the best matching profile and include one hidden " +
+          "line [[appearance:EXACT LABEL]] (copy the label exactly). Use this " +
+          "also to transition between scenery/places during a scene. Never show " +
+          "or explain the directive, and only include it when changing the look."
+      );
+      systemParts.push(lines.join("\n"));
     }
-    for (const profile of appearanceProfiles.slice(0, 40)) {
-      const bits = [String(profile.label || "Profile").trim()];
-      if (String(profile.tags || "").trim()) bits.push(`tags: ${String(profile.tags).trim()}`);
-      if (String(profile.description || "").trim()) bits.push(String(profile.description).trim());
-      lines.push("- " + bits.join(" · "));
-    }
-    if (appearanceProfiles.length > 40) {
-      lines.push(`- …and ${appearanceProfiles.length - 40} more profiles`);
-    }
-    lines.push(
-      "When the user asks to change the available theme/appearance, or when " +
-        "the roleplay scene moves to a place or atmosphere where a profile is " +
-        "best suited, choose the best matching profile and include one hidden " +
-        "line [[appearance:EXACT LABEL]] (copy the label exactly). Use this " +
-        "also to transition between scenery/places during a scene. Never show " +
-        "or explain the directive, and only include it when changing the look."
-    );
-    systemParts.push(lines.join("\n"));
   }
-  const mcpDefinitions =
+  const nativeTools = cfg.native_tools !== false;
+  const systemToolsOn = cfg.system_tools !== false;
+  const mcpDefinitionsRaw =
     Array.isArray(cfg.mcp_servers) && cfg.mcp_servers.length
       ? await fetchMcpToolDefinitions(cfg)
       : [];
-  const nativeTools = cfg.native_tools !== false;
-  const systemToolsOn = cfg.system_tools !== false;
+  const toolBudgetTokens = Math.min(
+    1800,
+    Math.max(400, Math.floor(inputBudget * 0.25))
+  );
+  const availableToolDefinitions = selectViewerToolDefinitions(
+    [
+      ...mcpDefinitionsRaw,
+      ...(systemToolsOn ? AGENT_TOOL_DEFINITIONS : []),
+    ],
+    String(last?.content || ""),
+    toolBudgetTokens
+  );
+  const mcpDefinitions = availableToolDefinitions.filter((item) =>
+    String(item?.function?.name || "").startsWith("mcp__")
+  );
   const toolsAvailable = systemToolsOn || mcpDefinitions.length > 0;
   if (mcpDefinitions.length) {
     const names = mcpDefinitions
       .map((item) => String(item?.function?.name || ""))
-      .filter(Boolean)
-      .slice(0, 40);
+      .filter(Boolean);
     systemParts.push(
-      "External MCP tools are available and should be preferred first over " +
-        "built-in tools whenever one of them can do the job: " +
+      "External MCP tools are available and preferred when one fits: " +
         names.join(", ") +
-        ". Use an MCP tool before falling back to a built-in tool."
+        ". Use one before falling back to built-in tools."
     );
   }
   if (toolsAvailable) {
@@ -5510,7 +5781,7 @@ async function avatarChat(event, messages) {
     systemParts.push(
       "The user asked to pick up a saved session. Use this transcript as " +
         `background context. Source: ${pickup.label}. Title: ${pickup.title}.\n\n` +
-        String(pickup.context).slice(-14000)
+        String(pickup.context).slice(-8000)
     );
   }
 
@@ -5640,12 +5911,8 @@ async function avatarChat(event, messages) {
     messages: payloadMessages,
     stream: false,
     temperature: Number(cfg.temperature ?? 0.7),
-    max_tokens: Math.max(256, Number(cfg.max_tokens ?? 8192) || 8192),
+    max_tokens: configuredMaxTokens,
   };
-  const availableToolDefinitions = [
-    ...mcpDefinitions,
-    ...(systemToolsOn ? AGENT_TOOL_DEFINITIONS : []),
-  ];
   if (nativeTools && availableToolDefinitions.length) {
     payload.tools = availableToolDefinitions;
     payload.tool_choice = "auto";
@@ -5664,7 +5931,23 @@ async function avatarChat(event, messages) {
       const controller = new AbortController();
       activeChatController = controller;
       let result;
-      const body = { ...payload, messages: payloadMessages };
+      const toolTokens = payload.tools
+        ? estimateTextTokens(JSON.stringify(payload.tools))
+        : 0;
+      const bodyMessages = trimViewerMessages(
+        payloadMessages,
+        Math.max(512, inputBudget - toolTokens)
+      );
+      const promptTokens = estimateMessagesTokens(bodyMessages) + toolTokens;
+      const requestMaxTokens = Math.max(
+        256,
+        Math.min(configuredMaxTokens, contextWindow - promptTokens - 128)
+      );
+      const body = {
+        ...payload,
+        messages: bodyMessages,
+        max_tokens: requestMaxTokens,
+      };
       try {
         result = await requestChat(backend, body, controller.signal);
       } finally {
@@ -5716,10 +5999,13 @@ async function avatarChat(event, messages) {
     const visibleParts = [];
     const toolImages = [];
     const usageTotals = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
-    let toolTextBudget = 40000;
+    let toolTextBudget = Math.max(
+      2000,
+      Math.min(12000, Math.floor(inputBudget * 2))
+    );
     const capToolText = (value) => {
       const text = String(value || "");
-      const limit = Math.min(12000, Math.max(0, toolTextBudget));
+      const limit = Math.min(6000, Math.max(0, toolTextBudget));
       const clipped = text.slice(0, limit);
       toolTextBudget -= clipped.length;
       return clipped;

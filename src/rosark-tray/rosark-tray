@@ -151,11 +151,23 @@ def open_external_url(uri):
     return True
 
 
+_JSON_CACHE = {}
+
+
 def read_json(path, fallback):
+    """Read a small JSON file, caching by inode/size/mtime for idle polling."""
     try:
+        stat = os.stat(path)
+        sig = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        cached = _JSON_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
         with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            data = json.load(handle)
+        _JSON_CACHE[path] = (sig, data)
+        return data
     except (OSError, ValueError):
+        _JSON_CACHE.pop(path, None)
         return fallback
 
 
@@ -707,8 +719,15 @@ def main():
             flash_color,
             flash_dot_color,
         )
+        active = bool(
+            enabled
+            or solid
+            or level > 0.0
+            or response_flash
+            or tokens_active
+        )
         if not force and key == meter_state["key"]:
-            return True
+            return active
         meter_state["key"] = key
         try:
             icon.set_from_pixbuf(
@@ -731,49 +750,19 @@ def main():
             )
         except (cairo.Error, TypeError):
             pass
-        return True
+        return active
 
-    # The default program icon stays recognisable; the meter rings it and
-    # brightens with the voice so the level is readable at panel size.
-    (
-        level,
-        color,
-        brightness,
-        enabled,
-        solid,
-        opacity,
-        tokens,
-        tokens_active,
-        show_tokens,
-        chatbox_visible,
-        response_flash,
-        flash_color,
-        flash_dot_color,
-    ) = mic_meter_state()
-    try:
-        icon.set_from_pixbuf(
-            tray_pixbuf(
-                level,
-                color,
-                brightness,
-                enabled,
-                solid,
-                opacity,
-                tokens=tokens,
-                tokens_active=tokens_active,
-                show_tokens=show_tokens,
-                chatbox_visible=chatbox_visible,
-                response_flash=response_flash,
-                flash_phase=bool(
-                    response_flash and ((time.monotonic() % 0.6) < 0.3)
-                ),
-                flash_color=flash_color,
-                flash_dot_color=flash_dot_color,
-            )
-        )
-    except (cairo.Error, TypeError):
-        pass
-    GLib.timeout_add(60, render_meter)
+    # Draw the initial tray state once, then poll quickly only while the
+    # meter/flash/token badges are active and slowly while idle.
+    meter_state["active"] = render_meter(force=True)
+
+    def meter_tick():
+        active = render_meter()
+        meter_state["active"] = active
+        GLib.timeout_add(60 if active else 500, meter_tick)
+        return False
+
+    GLib.timeout_add(60 if meter_state["active"] else 500, meter_tick)
 
     menu = Gtk.Menu()
 

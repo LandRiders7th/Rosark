@@ -4293,7 +4293,10 @@ const chatHide = document.getElementById("chathide");
 const chatExpand = document.getElementById("chatexpand");
 const chatClear = document.getElementById("chatclear");
 const chatEmpty = document.getElementById("chatempty");
-document.addEventListener("visibilitychange", () => notifyChatboxVisibility());
+document.addEventListener("visibilitychange", () => {
+  notifyChatboxVisibility(true);
+  if (!document.hidden) refreshChatHistory();
+});
 chatbar?.addEventListener("transitionend", () => notifyChatboxVisibility());
 notifyChatboxVisibility(true);
 let chatboxVisibilityTimer = setInterval(() => {
@@ -5597,7 +5600,16 @@ async function clearChatConversation() {
 
 async function refreshChatHistory() {
   // Library preview instances must never render or speak the shared chat.
-  if (PREVIEW || chatBusy || !chatlog || !window.avatarAPI?.history) return;
+  // Hidden/minimized windows resume immediately on visibilitychange.
+  if (
+    PREVIEW ||
+    chatBusy ||
+    document.hidden ||
+    !chatlog ||
+    !window.avatarAPI?.history
+  ) {
+    return;
+  }
   let items = [];
   try {
     items = await window.avatarAPI.history();

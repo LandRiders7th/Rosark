@@ -1172,17 +1172,12 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 BUILD_MODE_PROMPT = (
-    "Build mode is active in this existing conversation. Work like a capable "
-    "coding agent: inspect the relevant files and project state before "
-    "changing anything, plan briefly, then make focused edits and run the "
-    "commands or tests needed to verify your work. Use the available tools "
-    "proactively and keep going through multi-step tasks until the request is "
-    "actually complete. Prefer editing existing files over rewriting them "
-    "from scratch, preserve unrelated user changes, call MCP tools first when "
-    "one fits, and show images in the chat when an image helps or when a tool "
-    "returns one. Report concisely what changed and what was verified; never "
-    "claim a command or change succeeded without tool output. Keep using the "
-    "same conversation history and do not reset context when build mode is on."
+    "Build mode is active in this conversation. Inspect relevant files and "
+    "state, plan briefly, make focused edits, and run needed checks. Use "
+    "available tools, prefer editing over rewriting, preserve unrelated "
+    "changes, try fitting MCP tools first, and show helpful images. Report "
+    "concisely what changed and was verified; never claim success without "
+    "tool output. Keep the same conversation history until the task is done."
 )
 
 DEFAULT_CONFIG = {
@@ -3550,17 +3545,16 @@ def _clean_image_paths(images):
     return cleaned
 
 
-def append_shared_message(
+def make_shared_message(
     role, content, record_id=None, thinking="", echo=False, images=None
 ):
-    """Append one message to the transcript shared with the avatar window."""
+    """Build one transcript record without touching disk."""
     text = str(content or "").strip()
     paths = _clean_image_paths(images)
     if role not in ("user", "assistant", "system", "notice") or (
         not text and not paths
     ):
         return None
-    messages = load_shared_chat()
     record = {
         "id": record_id or uuid.uuid4().hex,
         "role": role,
@@ -3572,6 +3566,24 @@ def append_shared_message(
         record["echo"] = True
     if paths:
         record["images"] = paths
+    return record
+
+
+def append_shared_message(
+    role, content, record_id=None, thinking="", echo=False, images=None
+):
+    """Append one message to the transcript shared with the avatar window."""
+    record = make_shared_message(
+        role,
+        content,
+        record_id=record_id,
+        thinking=thinking,
+        echo=echo,
+        images=images,
+    )
+    if record is None:
+        return None
+    messages = load_shared_chat()
     messages.append(record)
     # Keep the store bounded while retaining plenty of conversational context.
     save_shared_chat(messages[-400:])
@@ -6666,10 +6678,21 @@ def _strata_session_file(session_id):
     return ""
 
 
+_STRATA_RECORD_CACHE = {}
+
+
 def _strata_records(session_id):
     path = _strata_session_file(session_id)
     if not path or not os.path.exists(path):
         return []
+    try:
+        stat = os.stat(path)
+        sig = (path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return []
+    cached = _STRATA_RECORD_CACHE.get(path)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
     try:
         if path.endswith(".zstd"):
             zstd = shutil.which("zstd") or "zstd"
@@ -6697,6 +6720,9 @@ def _strata_records(session_id):
             continue
         if isinstance(item, dict):
             records.append(item)
+    if len(_STRATA_RECORD_CACHE) >= 64:
+        _STRATA_RECORD_CACHE.pop(next(iter(_STRATA_RECORD_CACHE)), None)
+    _STRATA_RECORD_CACHE[path] = (sig, records)
     return records
 
 
@@ -7542,7 +7568,7 @@ def find_session_for_prompt(prompt):
     return None
 
 
-def session_pickup_context(session, limit=80, max_chars=14_000):
+def session_pickup_context(session, limit=60, max_chars=8_000):
     """Format a saved session as model context for a pickup request."""
     lines = []
     for message in session["messages"][-limit:]:
@@ -7807,16 +7833,11 @@ AGENT_TOOL_SCHEMAS = {
 
 NATIVE_TOOL_BACKENDS = {"lmstudio", "hermes", "lu", "api", "strata", "gpt4all"}
 AGENT_NATIVE_TOOL_SPEC = (
-    "You can run shell commands and open or launch desktop programs and "
-    "applications on the user's computer. When the user asks to open or start "
-    "an app or program, call open_app (or run) instead of saying you cannot "
-    "launch applications. Use the provided tools when they genuinely help. "
-    "Call them through the function-calling interface instead of describing a "
-    "command. Do not claim you ran a tool until you receive its result. After "
-    "a tool result, use it to answer or make the next needed call; never "
-    "repeat an identical call. Base your final answer only on the actual tool "
-    "results; never invent file contents, values, or command output. Keep "
-    "final answers short unless the user asks for detail."
+    "Use the provided tools when they help, through function calling only. "
+    "For apps, use open_app (or run) instead of refusing. Never claim a tool "
+    "ran before receiving its result; after a result, answer or make the next "
+    "needed call and never repeat identical calls. Base answers only on real "
+    "tool results; never invent output. Keep replies short unless asked."
 )
 # Small local models often invent near-miss tool names for the bracketed
 # [tool name="..."] shape taught by the system prompt (e.g. "run_command").
@@ -9664,13 +9685,41 @@ def estimate_tokens(value):
     return max(1, (len(text) + 3) // 4)
 
 
+def estimate_content_tokens(content):
+    """Estimate tokens for message content without counting image base64 data."""
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if isinstance(part, dict):
+                kind = str(part.get("type") or "")
+                if kind in ("image_url", "image", "input_image") or "image_url" in part:
+                    # Image encodings are huge character strings but models bill
+                    # them as a bounded image cost, not as text tokens.
+                    total += 512
+                elif "text" in part:
+                    total += estimate_tokens(part.get("text"))
+                else:
+                    total += estimate_tokens(part)
+            elif part is not None:
+                total += estimate_tokens(part)
+        return total
+    if isinstance(content, dict):
+        if "image_url" in content or str(content.get("type") or "") in (
+            "image_url", "image", "input_image"
+        ):
+            return 512
+        if "text" in content:
+            return estimate_tokens(content.get("text"))
+    return estimate_tokens(content)
+
+
 def estimate_messages_tokens(messages):
     total = 0
     for item in messages or []:
         if not isinstance(item, dict):
             continue
         total += 4
-        total += estimate_tokens(item.get("content"))
+        total += estimate_content_tokens(item.get("content"))
         if item.get("tool_calls"):
             total += estimate_tokens(item.get("tool_calls"))
         if item.get("name"):
@@ -10205,7 +10254,7 @@ def compact_history_for_budget(history, budget_tokens):
     if not items:
         return "", []
     budget_tokens = max(240, int(budget_tokens))
-    total = sum(4 + estimate_tokens(item.get("content")) for item in items)
+    total = sum(4 + estimate_content_tokens(item.get("content")) for item in items)
     if total <= budget_tokens:
         return "", items
     system_items = [item for item in items if item.get("role") == "system"]
@@ -10215,7 +10264,7 @@ def compact_history_for_budget(history, budget_tokens):
     kept = []
     used = 0
     for item in reversed(convo):
-        cost = 4 + estimate_tokens(item.get("content"))
+        cost = 4 + estimate_content_tokens(item.get("content"))
         if kept and used + cost > keep_budget:
             break
         if not kept and cost > keep_budget:
@@ -10223,7 +10272,7 @@ def compact_history_for_budget(history, budget_tokens):
             item["content"] = truncate_text_smart(
                 _message_text(item.get("content")), max(400, keep_budget * 4)
             )
-            cost = 4 + estimate_tokens(item.get("content"))
+            cost = 4 + estimate_content_tokens(item.get("content"))
         kept.append(item)
         used += cost
         if len(kept) >= 16:
@@ -14885,6 +14934,7 @@ class MainWindow(Adw.ApplicationWindow):
         # Keep the tray snapshot warm even while a reply is generating. The
         # microphone meter stops updating during generation, but the wake
         # activation state still needs to reach the tray for the whole turn.
+        self._mic_tick_interval = 100
         self._mic_source = GLib.timeout_add(100, self._mic_publish_tick)
         GLib.idle_add(lambda: (self._apply_avatar(), False)[1])
 
@@ -21392,6 +21442,20 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _mic_publish_tick(self):
         self._refresh_response_flash_state()
+        active = bool(
+            (self.cfg.get("voice_input") and getattr(self, "_voice_listening", False))
+            or getattr(self, "_wake_activated", False)
+            or getattr(self, "_response_flash_active_cache", False)
+            or getattr(self, "_token_request_active", False)
+            or getattr(self, "avatar_speaking", False)
+            or self._assistant_speaking()
+            or self._tts_playing()
+        )
+        interval = 100 if active else 400
+        if interval != getattr(self, "_mic_tick_interval", 100):
+            self._mic_tick_interval = interval
+            self._mic_source = GLib.timeout_add(interval, self._mic_publish_tick)
+            return False
         return True
 
     def _model_message_bubble_hex(self):
@@ -28788,7 +28852,7 @@ class MainWindow(Adw.ApplicationWindow):
         stop = self._session_monitor_stop
         started_ms = time.time() * 1000.0
         previous = None
-        while not stop.wait(10):
+        while not stop.wait(30):
             try:
                 current = session_snapshot()
             except Exception:  # noqa: BLE001
@@ -33334,7 +33398,7 @@ class MainWindow(Adw.ApplicationWindow):
             )
             initial_tool_tokens = (
                 estimate_tokens(initial_plan["definitions"])
-                if initial_plan["definitions"]
+                if initial_protocol_native and initial_plan["definitions"]
                 else 0
             )
             history_budget = max(
@@ -33402,7 +33466,7 @@ class MainWindow(Adw.ApplicationWindow):
                 )
                 tools_tokens = (
                     estimate_tokens(plan["definitions"])
-                    if protocol != "none"
+                    if protocol == "native"
                     else 0
                 )
                 message_budget = max(512, input_budget - tools_tokens)
@@ -33944,6 +34008,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.history = []
         self._last_pickup = None
         budget = 60_000
+        shared_records = []
         for message in messages[-250:]:
             role = str(message.get("role") or "assistant")
             text = str(
@@ -33958,13 +34023,22 @@ class MainWindow(Adw.ApplicationWindow):
             display_role = role if role in ("user", "assistant") else "assistant"
             self._add_message(display_role, text, thinking, images=images)
             if display_role in ("user", "assistant"):
-                self._share_message(
-                    display_role, text, thinking, images=images
+                record = make_shared_message(
+                    display_role, text, thinking=thinking, images=images
                 )
+                if record is not None:
+                    shared_records.append(record)
+                    self._seen_shared_ids.add(record["id"])
             if role in ("user", "assistant", "system") and text.strip() and budget > 0:
                 clipped = text[-budget:] if len(text) > budget else text
                 self.history.append({"role": role, "content": clipped})
                 budget -= len(clipped)
+        # Batch the shared transcript write and viewer refresh instead of
+        # rewriting the JSON file and messaging the renderer once per bubble.
+        if shared_records:
+            save_shared_chat(shared_records[-400:])
+            if self._avatar_mode() == "chat":
+                self._send_avatar_control({"type": "refresh-chat"})
         if str(chat.get("source") or "") == "rosark":
             self._current_local_session_id = str(chat.get("id") or "")
         else:
