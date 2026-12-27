@@ -1547,7 +1547,7 @@ function cleanSpeechText(raw) {
     /* keep the original text if parsing fails */
   }
   let value = source
-    .replace(/\[\[(?:appearance|theme|scene|scenery|place|avatar|movement|action|move):[^\]]*\]\]/gi, " ")
+    .replace(/\[\[(?:appearance|theme|scene|scenery|place|display|avatar|movement|action|move):[^\]]*\]\]/gi, " ")
     .replace(/\[\[\s*tool\s*:[^\]]*\]\]/gis, " ")
     .replace(/```[\s\S]*?```/g, " ")
     .replace(/`[^`]*`/g, " ")
@@ -3412,6 +3412,14 @@ const BUILD_MODE_PROMPT =
   "concisely what changed and was verified; never claim success without " +
   "tool output. Keep the same conversation history until the task is done.";
 
+const DISPLAY_MODE_PROMPT =
+  "Avatar display control (hidden from transcript): when the user asks to " +
+  "show, hide, turn off, or move the avatar display, include one hidden line " +
+  "using the exact display name: [[display:Off]] for no avatar, " +
+  "[[display:In chat]] for an in-chat avatar, or [[display:Desktop]] for a " +
+  "desktop avatar. You may switch between Off, In chat and Desktop whenever " +
+  "the user asks; do not include this directive for unrelated requests.";
+
 const AGENT_TOOL_FENCE_LANGS = new Set([
   "tool",
   "tool_call",
@@ -5153,11 +5161,175 @@ function resolveAvatarEntry(entries, target, allow, activePath = "") {
 function stripAvatarDirective(text) {
   return String(text || "")
     .replace(
-      /\[\[\s*(?:appearance|theme|scene|scenery|place|avatar|movement|action|move|camera|light|lighting|face|expression|eyes|eye|gaze)\s*:[^\]]*\]\]/gi,
+      /\[\[\s*(?:appearance|theme|scene|scenery|place|display|avatar|movement|action|move|camera|light|lighting|face|expression|eyes|eye|gaze)\s*:[^\]]*\]\]/gi,
       ""
     )
     .replace(/[ \t]+\n/g, "\n")
     .trim();
+}
+
+const DISPLAY_MODE_ALIASES = {
+  off: "off",
+  "no avatar": "off",
+  "avatar off": "off",
+  "display off": "off",
+  none: "off",
+  hidden: "off",
+  hide: "off",
+  "hide avatar": "off",
+  disabled: "off",
+  disable: "off",
+  chat: "chat",
+  "in chat": "chat",
+  "in-chat": "chat",
+  inchat: "chat",
+  in_chat: "chat",
+  "chat avatar": "chat",
+  "in chat avatar": "chat",
+  "display in chat": "chat",
+  "display inchat": "chat",
+  "avatar in chat": "chat",
+  "inside chat": "chat",
+  desktop: "desktop",
+  "desktop avatar": "desktop",
+  "desktop mode": "desktop",
+  "on desktop": "desktop",
+  "display desktop": "desktop",
+  window: "desktop",
+  windowed: "desktop",
+  "avatar on desktop": "desktop",
+};
+
+function normalizeDisplayMode(value) {
+  const raw = String(value || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_-]+/g, " ")
+    .trim();
+  return DISPLAY_MODE_ALIASES[raw] || "";
+}
+
+function displayModeRequest(text) {
+  const low = String(text || "").toLowerCase();
+  if (
+    !/\b(avatar|display|show|hide|turn|switch|change|enable|disable|desktop|inchat|chat)\b/.test(
+      low
+    )
+  ) {
+    return "";
+  }
+  if (
+    /\b(?:no avatar|avatar off|display off|turn off (?:the |your )?avatar|hide (?:the |your )?avatar|disable (?:the |your )?avatar|remove (?:the |your )?avatar|stop showing (?:the |your )?avatar|switch (?:the )?avatar display off)\b/.test(
+      low
+    )
+  ) {
+    return "off";
+  }
+  if (
+    /\b(?:in[\s_-]*chat(?: avatar)?|display in[\s_-]*chat|show (?:the |your )?avatar in[\s_-]*chat|avatar in[\s_-]*chat|inside chat)\b/.test(
+      low
+    ) &&
+    /\b(avatar|display|show|switch|change|turn)\b/.test(low)
+  ) {
+    return "chat";
+  }
+  if (
+    /\b(?:desktop avatar|avatar on (?:the )?desktop|avatar (?:in|to|on) desktop(?: mode)?|display (?:to )?desktop|desktop display|(?:show|put|move|switch|change) (?:the |your )?avatar (?:to |on |in )?(?:the )?desktop)\b/.test(
+      low
+    )
+  ) {
+    return "desktop";
+  }
+  if (
+    /\b(?:show|display|enable|turn on|bring back|restore) (?:the |your )?avatar\b/.test(
+      low
+    )
+  ) {
+    return "chat";
+  }
+  return "";
+}
+
+function escapeRegExpText(value) {
+  return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function namedDisplayModeRequest(text, cfg = {}) {
+  const low = String(text || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!low) return "";
+  const avatarName = String(cfg?.avatar_name || "").trim().toLowerCase();
+  const assistantName = String(cfg?.assistant_name || "").trim().toLowerCase();
+  if (!avatarName && !assistantName) return "";
+  const mentions = (name) => {
+    if (name.length < 2) return false;
+    const parts = name.split(/\s+/).map(escapeRegExpText).join("\\s+");
+    const patterns = [
+      new RegExp(
+        `\\b(?:change|switch|swap|turn|go|move)(?:\\s+(?:it|me))?\\s+(?:in)?to\\s+(?:the\\s+)?(?:avatar\\s+|display\\s+)?${parts}\\b`,
+        "i"
+      ),
+      new RegExp(
+        `\\b(?:bring|get|put|turn|switch)\\s+(?:the\\s+)?(?:avatar\\s+)?${parts}\\s+(?:on|up|back|out|here)\\b`,
+        "i"
+      ),
+      new RegExp(`\\b(?:bring|get)\\s+(?:the\\s+)?(?:avatar\\s+)?${parts}\\b`, "i"),
+      new RegExp(
+        `\\b(?:show|display|enable|activate|restore|summon)\\s+(?:the\\s+)?(?:avatar\\s+)?${parts}\\b`,
+        "i"
+      ),
+      new RegExp(`\\b(?:back\\s+to|be)\\s+(?:the\\s+)?${parts}\\b`, "i"),
+    ];
+    return patterns.some((pattern) => pattern.test(low));
+  };
+  const avatarHit = Boolean(avatarName && mentions(avatarName));
+  const assistantHit = Boolean(assistantName && mentions(assistantName));
+  if (avatarHit && assistantHit) return "";
+  if (avatarHit) {
+    const current = String(cfg?.avatar_mode || "") === "window"
+      ? "desktop"
+      : String(cfg?.avatar_mode || "");
+    if (current === "chat" || current === "desktop") return current;
+    const last = String(cfg?.last_avatar_display_mode || "");
+    return last === "desktop" ? "desktop" : "chat";
+  }
+  if (assistantHit) return "off";
+  return "";
+}
+
+function displayModePromptForCfg(cfg = {}) {
+  const parts = [DISPLAY_MODE_PROMPT];
+  const avatarName = String(cfg?.avatar_name || "").trim();
+  const assistantName = String(cfg?.assistant_name || "").trim();
+  if (avatarName || assistantName) {
+    const names = [];
+    if (avatarName) names.push(`avatar display name "${avatarName}"`);
+    if (assistantName) names.push(`no-avatar name "${assistantName}"`);
+    parts.push(
+      `Persona names: ${names.join(" and ")}. If the user says to change to, ` +
+        "bring on, or get the avatar display name, switch to the avatar " +
+        "display; if they say that for the no-avatar name, switch to Off."
+    );
+  }
+  return parts.join("\n\n");
+}
+
+function resolveDisplayModeSwitch(text, userText = "", cfg = {}) {
+  const directive = /\[\[\s*(?:display|avatar[ _-]?mode|avatar[ _-]?display)\s*:\s*([^\]]+?)\s*\]\]/i.exec(
+    String(text || "")
+  );
+  if (directive) {
+    if (replyRefusesAvatar(text)) return "";
+    return normalizeDisplayMode(directive[1]);
+  }
+  const named = namedDisplayModeRequest(userText, cfg);
+  if (named) {
+    if (replyRefusesAvatar(text)) return "";
+    return named;
+  }
+  const requested = displayModeRequest(userText);
+  if (!requested) return "";
+  if (replyRefusesAvatar(text)) return "";
+  return replyAcceptsAvatar(text) ? requested : "";
 }
 
 function isExplicitAdultRequest(text) {
@@ -5196,16 +5368,16 @@ function extractAvatarTarget(text) {
 }
 
 function replyRefusesAvatar(text) {
-  const body = String(text || "").replace(/\[\[(?:appearance|theme|scene|scenery|place|avatar|movement|action|move):[^\]]*\]\]/gi, " ");
+  const body = String(text || "").replace(/\[\[(?:appearance|theme|scene|scenery|place|display|avatar|movement|action|move):[^\]]*\]\]/gi, " ");
   return /\b(can't|cannot|can not|won't|will not|unable|not able|decline|refuse|sorry|not going to|i don't|i do not|no way|afraid i)\b/i.test(
     body
   );
 }
 
 function replyAcceptsAvatar(text) {
-  const body = String(text || "").replace(/\[\[(?:appearance|theme|scene|scenery|place|avatar|movement|action|move):[^\]]*\]\]/gi, " ");
+  const body = String(text || "").replace(/\[\[(?:appearance|theme|scene|scenery|place|display|avatar|movement|action|move):[^\]]*\]\]/gi, " ");
   if (replyRefusesAvatar(body)) return false;
-  return /\b(sure|certainly|of course|absolutely|okay|ok|alright|yes|done|changed|changing|switched|switching|updated|updating|wearing|put on|putting on|took off|taking off|removed|removing|undressed|dressed|slipped into|now in|there you go|as you wish|here you go|voil[aà]|ta-da|i've|i have)\b/i.test(
+  return /\b(sure|certainly|of course|absolutely|okay|ok|alright|yes|done|changed|changing|switched|switching|updated|updating|showing|hiding|displaying|enabled|disabled|opened|closed|moved|wearing|put on|putting on|took off|taking off|removed|removing|undressed|dressed|slipped into|now in|there you go|as you wish|here you go|voil[aà]|ta-da|i've|i have)\b/i.test(
     body
   );
 }
@@ -5303,6 +5475,14 @@ function currentAvatarPath() {
 const pendingAvatarSwitches = new Map();
 
 function resolveAvatarSwitch(text, userText = "", event = null) {
+  if (
+    (displayModeRequest(userText) ||
+      namedDisplayModeRequest(userText, cfg) ||
+      /\[\[\s*(?:display|avatar[ _-]?mode|avatar[ _-]?display)\s*:/i.test(String(text || ""))) &&
+    !/\[\[avatar:\s*[^\]]+\]\]/i.test(String(text || ""))
+  ) {
+    return null;
+  }
   const cfg = readJson(configFile, {});
   if (String(cfg.avatar_mode || "") === "off") return null;
   const allow = Boolean(cfg.avatar_allow_nsfw);
@@ -5591,6 +5771,7 @@ async function avatarChat(event, messages) {
     (avatarEnabled && cfg.avatar_system_prompt) ||
       cfg.system_prompt ||
       "You are a helpful, concise local AI assistant. Answer clearly, use Markdown for code, and admit uncertainty.",
+    displayModePromptForCfg(cfg),
   ];
   const avatarName = String(
     (avatarEnabled ? cfg.avatar_name : cfg.assistant_name) || ""
@@ -6133,6 +6314,19 @@ async function avatarChat(event, messages) {
         false,
         toolImages
       );
+      let displayMode = "";
+      try {
+        displayMode = resolveDisplayModeSwitch(
+          rawText,
+          last?.content || "",
+          cfg
+        );
+      } catch {
+        displayMode = "";
+      }
+      if (displayMode) {
+        sendStatus({ type: "apply-display-mode", mode: displayMode });
+      }
       result.text = rawText;
       result.images = toolImages
         .map((item) => localImageDataUrl(item))

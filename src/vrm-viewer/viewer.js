@@ -3841,7 +3841,7 @@ function cleanSpeech(text) {
   // [...], plus unmarked third-person action narration, so the TTS never
   // reads out what the model is doing in third person.
   let value = stripReasoningBlocks(text || "")
-    .replace(/\[\[(?:appearance|theme|scene|scenery|place|avatar|movement|action|move):[^\]]*\]\]/gi, " ")
+    .replace(/\[\[(?:appearance|theme|scene|scenery|place|display|avatar|movement|action|move):[^\]]*\]\]/gi, " ")
     .replace(/\[\[\s*tool\s*:[^\]]*\]\]/gis, " ")
     .replace(/```[\s\S]*?```/g, " code block ")
     .replace(/`[^`]*`/g, " ")
@@ -5347,7 +5347,7 @@ function stripToolCallText(raw) {
 
 function visibleChatText(text) {
   return stripReasoningBlocks(stripToolCallText(String(text || "")))
-    .replace(/\[\[\s*(?:appearance|theme|scene|scenery|place|avatar|movement|action|move|face|expression|eyes|eye|gaze)\s*:[^\]]*\]\]/gi, "")
+    .replace(/\[\[\s*(?:appearance|theme|scene|scenery|place|display|avatar|movement|action|move|face|expression|eyes|eye|gaze)\s*:[^\]]*\]\]/gi, "")
     .replace(/\[\[\s*(?:camera|light|lighting)\s*:[^\]]*\]\]/gi, "")
     // **...** (and single-asterisk roleplay actions) drive avatar actions and
     // mood, but the markers themselves are not shown in the transcript.
@@ -5824,7 +5824,7 @@ chatform?.addEventListener("submit", async (event) => {
     // hidden trigger markup it already acted on.
     const stripDirective = (text) =>
       String(text || "").replace(
-        /\[\[\s*(?:appearance|theme|scene|scenery|place|avatar|movement|action|move|camera|light|lighting|face|expression|eyes|eye|gaze)\s*:[^\]]*\]\]/gi,
+        /\[\[\s*(?:appearance|theme|scene|scenery|place|display|avatar|movement|action|move|camera|light|lighting|face|expression|eyes|eye|gaze)\s*:[^\]]*\]\]/gi,
         ""
       );
     const outgoing = chatHistory

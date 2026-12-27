@@ -283,6 +283,27 @@ def mic_meter_state():
     flash_dot_color = (
         normalized_hex(data.get("flash_dot_color")) if fresh else ""
     ) or contrast_hex(flash_color)
+    try:
+        progress = (
+            max(0.0, min(1.0, float(data.get("progress") or 0.0)))
+            if fresh
+            else 0.0
+        )
+    except (TypeError, ValueError):
+        progress = 0.0
+    progress_color = (
+        normalized_hex(data.get("progress_color")) if fresh else ""
+    ) or normalized_hex(config.get("progress_color")) or "#3584e4"
+    try:
+        if fresh and "progress_opacity" in data:
+            progress_opacity = float(data.get("progress_opacity"))
+        else:
+            progress_opacity = 1.0 - float(
+                config.get("progress_transparency", 0) or 0
+            ) / 100.0
+    except (TypeError, ValueError):
+        progress_opacity = 1.0
+    progress_opacity = max(0.0, min(1.0, progress_opacity))
     return (
         max(0.0, min(1.0, level)) if listening else 0.0,
         color,
@@ -297,6 +318,9 @@ def mic_meter_state():
         response_flash,
         flash_color,
         flash_dot_color,
+        progress,
+        progress_color,
+        progress_opacity,
     )
 
 
@@ -480,6 +504,9 @@ def draw_tray_surface(
     flash_phase=False,
     flash_color="#3584e4",
     flash_dot_color="#ffffff",
+    progress=0.0,
+    progress_color="#3584e4",
+    progress_opacity=1.0,
 ):
     """Draw the app icon with the voice meter ringing it.
 
@@ -515,7 +542,7 @@ def draw_tray_surface(
             flash_dot_color,
             alpha,
         )
-    elif show_tokens and tokens_active and not chatbox_visible:
+    elif show_tokens and tokens_active:
         draw_fitted_text(
             cr,
             format_token_count(tokens),
@@ -532,6 +559,30 @@ def draw_tray_surface(
             cr.paint()
         else:
             draw_fallback_icon(cr, size)
+
+    # Loading/generation progress ring matches the in-chat voice button.
+    try:
+        progress = max(0.0, min(1.0, float(progress or 0.0)))
+    except (TypeError, ValueError):
+        progress = 0.0
+    try:
+        progress_opacity = max(0.0, min(1.0, float(progress_opacity or 0.0)))
+    except (TypeError, ValueError):
+        progress_opacity = 1.0
+    if progress > 0.001:
+        pr, pg, pb = meter_rgb(progress_color)
+        cr.set_source_rgba(pr, pg, pb, 0.96 * progress_opacity)
+        cr.set_line_width(line)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        inner_radius = max(2.0, radius - line * 1.7)
+        cr.arc(
+            cx,
+            cy,
+            inner_radius,
+            -math.pi / 2.0,
+            -math.pi / 2.0 + 2.0 * math.pi * progress,
+        )
+        cr.stroke()
 
     if not enabled:
         return surface
@@ -576,6 +627,9 @@ def tray_pixbuf(
     flash_phase=False,
     flash_color="#3584e4",
     flash_dot_color="#ffffff",
+    progress=0.0,
+    progress_color="#3584e4",
+    progress_opacity=1.0,
 ):
     surface = draw_tray_surface(
         level,
@@ -593,6 +647,9 @@ def tray_pixbuf(
         flash_phase=flash_phase,
         flash_color=flash_color,
         flash_dot_color=flash_dot_color,
+        progress=progress,
+        progress_color=progress_color,
+        progress_opacity=progress_opacity,
     )
     return Gdk.pixbuf_get_from_surface(surface, 0, 0, size, size)
 
@@ -698,6 +755,9 @@ def main():
             response_flash,
             flash_color,
             flash_dot_color,
+            progress,
+            progress_color,
+            progress_opacity,
         ) = mic_meter_state()
         quantized = round(level * 50) / 50.0
         flash_phase = bool(
@@ -718,6 +778,9 @@ def main():
             flash_phase,
             flash_color,
             flash_dot_color,
+            round(progress, 3),
+            progress_color,
+            round(progress_opacity, 2),
         )
         active = bool(
             enabled
@@ -725,6 +788,7 @@ def main():
             or level > 0.0
             or response_flash
             or tokens_active
+            or progress > 0.001
         )
         if not force and key == meter_state["key"]:
             return active
@@ -746,6 +810,9 @@ def main():
                     flash_phase=flash_phase,
                     flash_color=flash_color,
                     flash_dot_color=flash_dot_color,
+                    progress=progress,
+                    progress_color=progress_color,
+                    progress_opacity=progress_opacity,
                 )
             )
         except (cairo.Error, TypeError):
@@ -785,15 +852,32 @@ def main():
     # Avatar display chooser, mirroring Settings → Avatar → Display.
     display_item = Gtk.MenuItem(label="Display avatar options")
     display_menu = Gtk.Menu()
-    result = run_cli(["config", "get", "avatar_mode"])
-    current_mode = result.stdout.strip() if result and result.stdout else ""
-    if current_mode == "window":
-        current_mode = "desktop"
-    if current_mode not in ("off", "chat", "desktop"):
-        legacy = run_cli(["config", "get", "avatar_in_chat"])
-        current_mode = (
-            "chat" if legacy and legacy.stdout.strip() == "true" else "off"
-        )
+    display_guard = {"setting": False}
+    display_radios = {}
+
+    def current_display_mode():
+        cfg = read_json(CONFIG_FILE, {})
+        mode = str(cfg.get("avatar_mode") or "")
+        if mode == "window":
+            mode = "desktop"
+        if mode not in ("off", "chat", "desktop"):
+            mode = "chat" if cfg.get("avatar_in_chat") else "off"
+        return mode
+
+    def refresh_display_items():
+        if display_guard["setting"]:
+            return
+        current_mode = current_display_mode()
+        current_radio = display_radios.get(current_mode)
+        if current_radio is not None and current_radio.get_active():
+            return
+        display_guard["setting"] = True
+        try:
+            for mode, radio in display_radios.items():
+                radio.set_active(mode == current_mode)
+        finally:
+            display_guard["setting"] = False
+
     first_radio = None
     for label, mode in (
         ("Off", "off"),
@@ -805,13 +889,17 @@ def main():
             first_radio = radio
         else:
             radio = Gtk.RadioMenuItem.new_with_label_from_widget(first_radio, label)
-        if mode == current_mode:
-            radio.set_active(True)
+        display_radios[mode] = radio
         radio.connect(
             "toggled",
-            lambda w, m=mode: w.get_active() and app_action("avatar-" + m),
+            lambda w, m=mode: (
+                not display_guard["setting"]
+                and w.get_active()
+                and app_action("avatar-" + m)
+            ),
         )
         display_menu.append(radio)
+    refresh_display_items()
     display_item.set_submenu(display_menu)
     menu.append(display_item)
 
@@ -909,6 +997,7 @@ def main():
     update_separator.hide()
 
     def popup_menu(item, button, activate_time):
+        refresh_display_items()
         refresh_voice_item()
         refresh_update_item()
         menu.popup(
