@@ -60,7 +60,6 @@ name_files = [
     "src/vrm-viewer/viewer.html",
     "src/vrm-viewer/style.css",
     "src/vrm-viewer/package.json",
-    "src/vrm-viewer/vrma/README.md",
     f"share/applications/{current_id}.desktop",
     f"share/applications/{OLD_SLUG}-cli.desktop",
     f"share/icons/hicolor/scalable/apps/{current_id}.svg",

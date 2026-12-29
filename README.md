@@ -93,7 +93,7 @@ src/
   rosark-gtk/        GTK 4 / libadwaita desktop app (Python)
   rosark-qt/         Qt 6 desktop app (Python + PySide6)
   rosark-tray/       tray helper (Python + Gtk)
-  vrm-viewer/         Electron VRM viewer (JS, HTML, CSS, three.js, VRMA clips)
+  vrm-viewer/         Electron VRM viewer (JS, HTML, CSS, three.js, VRM animation loader)
 share/
   applications/       .desktop entries
   icons/              app, tray and symbolic action icons
@@ -104,4 +104,4 @@ scripts/              helper scripts (rebrand, dev checks)
 ## Third-party components
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Bundled MIT-licensed:
-three.js, @pixiv/three-vrm, and the VRMA motion clips (Amica).
+three.js, @pixiv/three-vrm, and the VRM animation loader.

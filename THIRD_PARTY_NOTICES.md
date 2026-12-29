@@ -17,11 +17,13 @@ licenses are included below or alongside the files.
 - License: MIT — Copyright (c) 2019-2025 pixiv Inc.
 - Source: https://github.com/pixiv/three-vrm
 
-## Amica VRMA motion clips
+## VRM animation loader
 
-- Files: `src/vrm-viewer/vrma/*.vrma`
+- Files: `src/vrm-viewer/vrm-animation/VRMAnimation.js`,
+  `src/vrm-viewer/vrm-animation/VRMAnimationLoaderPlugin.js`,
+  `src/vrm-viewer/vrm-animation/arrayChunk.js`
 - License: MIT — Copyright (c) 2023 Semper AI, pixiv Inc.
-- Full text: `src/vrm-viewer/vrma/AMICA_LICENSE.txt`
+- Full text: `src/vrm-viewer/vrm-animation/LICENSE.txt`
 
 ## MIT License text
 

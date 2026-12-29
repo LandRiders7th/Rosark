@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { VRMLoaderPlugin, VRMUtils } from "./three-vrm.module.js";
-import { VRMAnimationLoaderPlugin } from "./vrma/VRMAnimationLoaderPlugin.js";
+import { VRMAnimationLoaderPlugin } from "./vrm-animation/VRMAnimationLoaderPlugin.js";
 import { convertVmdToVrma, isVpd, vpdToVmd } from "./vmd-core.js";
 
 const params = new URLSearchParams(window.location.search);
