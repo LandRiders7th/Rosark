@@ -111,6 +111,7 @@ scripts/              helper scripts (rebrand, dev checks)
 - [ ] Automate release changelogs and GitHub/AUR publishing
 - [ ] Continue reducing idle CPU and RAM usage in the UI and viewer
 - [ ] Keep GTK and Qt interfaces at full visual and behavioral parity
+- [ ] Explore and build an Android version of Rosark
 
 ## Third-party components
 
