@@ -11,6 +11,12 @@ The project is entirely self-contained in this folder:
 
 - **`rosark-gtk`** — GTK 4 / libadwaita app: Chat, Settings, Sessions,
   Libraries (avatars, wardrobe, movements), Tools and MCP control.
+- **`rosark-qt`** — Qt 6 interface mirroring the GTK 4 app: Chat, Settings,
+  Sessions, Models, Tools/MCP control, speech and voice, the Avatar, Movement,
+  Theme and Lighting libraries, Diagnostics and About. It shares Rosark's
+  config, themes, appearance profiles, session storage and chat backend, and
+  can be switched from the Theme library Interface section (or with
+  `ROSARK_UI_TOOLKIT=qt`).
 - **`rosark-tray`** — system tray helper with quick actions and a voice meter.
 - **`rosark`** — CLI companion (`rosark status`, `rosark up`, `rosark doctor`, …).
 - **`vrm-viewer`** — Electron renderer for VRM avatars with a chatbox, TTS,
@@ -27,21 +33,34 @@ The project is entirely self-contained in this folder:
 Requirements: Linux with Python 3.10+, PyGObject with GTK 4, libadwaita and
 Cairo (`python3-gi`, `python3-gi-cairo`, `python3-cairo`, `gir1.2-gtk-4.0`,
 `gir1.2-adw-1`), Electron, Node.js (only used for checks/dev), `bash`, `jq`
-and `curl`.
+and `curl`. The Qt 6 interface additionally needs PySide6 with Qt 6 SVG and
+Widgets (`pyside6` / `python3-pyside6` / `qt6-base` + `qt6-svg` depending on
+your distribution). Both interfaces drive the same Electron VRM viewer and
+`src/rosark-tray` helper.
 
 Optional extras discovered automatically when installed: GStreamer
 (`gst-launch-1.0` + `pipewiresink` for Spout2/OBS output), `xdotool` (desktop
-avatar layering), `whisper` / `ffplay` / `pico2wave` (voice), `rg` (fast file
-search), and the backends you want to manage (`opencode`, `lms`, `hermes`,
-`locally-uncensored`, `strata`, `gpt4all`).
+avatar layering), `whisper` / `ffplay` / `pico2wave` / `pocket-tts` /
+VoiceStudio (voice), `rg` (fast file search), and the backends you want to
+manage (`opencode`, `lms`, `hermes`, `locally-uncensored`, `strata`,
+`gpt4all`).
 
 Run straight from the checkout:
 
 ```bash
-./src/rosark-gtk/rosark-gtk      # GUI
+./src/rosark-gtk/rosark-gtk      # GTK 4 GUI (launches the configured interface)
+./src/rosark-qt/rosark-qt        # Qt 6 GUI
 ./src/rosark/rosark --help       # CLI
 ./src/rosark-tray/rosark-tray    # tray helper
 ```
+
+Both GUIs expose the same features, including local/API model routing, LM
+Studio/Hermes/Strata/GPT4All/Locally Uncensored endpoints, named API profiles,
+MCP servers and system tools, session browsing/preview/folders/import/export/
+fork/merge, chat attachments and vision, shared transcript with the avatar,
+TTS engines/voices, microphone voice input with wake words, desktop reply
+bubbles, configurable tray rings/token indicators, VRM library previews and
+editable themes, lighting, camera and frame layers.
 
 Or install menu entries and command symlinks into `~/.local`:
 
@@ -72,6 +91,7 @@ repository, so your keys and chats are never committed.
 src/
   rosark/            CLI (bash)
   rosark-gtk/        GTK 4 / libadwaita desktop app (Python)
+  rosark-qt/         Qt 6 desktop app (Python + PySide6)
   rosark-tray/       tray helper (Python + Gtk)
   vrm-viewer/         Electron VRM viewer (JS, HTML, CSS, three.js, VRMA clips)
 share/

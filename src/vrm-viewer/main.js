@@ -4,6 +4,8 @@ const path = require("path");
 const fs = require("fs");
 const os = require("os");
 const net = require("net");
+const http = require("http");
+const https = require("https");
 const { pathToFileURL, fileURLToPath } = require("url");
 
 // Transparent, frameless windows on X11 need these before app readiness.
@@ -57,6 +59,10 @@ const layer = arg("layer", "top"); // top | normal | bottom
 const model = arg("model", "");
 // Preview windows show one library entry only: no chat, no avatar hot-swap.
 const preview = arg("preview", "") !== "";
+// The Qt host draws its own conversation transcript, hold line and empty
+// state over the offscreen avatar stream, so the renderer's chat chrome must
+// stay out of those frames.
+const nativeChat = arg("native-chat", "") === "1";
 const startWidth = Math.max(120, parseInt(arg("width", "420"), 10) || 420);
 const startHeight = Math.max(160, parseInt(arg("height", "560"), 10) || 560);
 const startX = parseInt(arg("x", ""), 10);
@@ -294,7 +300,9 @@ function normalizeTtsVoice(value) {
   const voice = String(value || "").trim();
   if (!voice || voice === "auto") return DEFAULT_TTS_VOICE;
   if (path.isAbsolute(voice) && fs.existsSync(voice)) return voice;
-  return /^[a-z0-9+._-]+$/i.test(voice) ? voice : DEFAULT_TTS_VOICE;
+  return /^(?:voicestudio:)?[a-z0-9+._-]+$/i.test(voice)
+    ? voice
+    : DEFAULT_TTS_VOICE;
 }
 
 
@@ -1186,8 +1194,21 @@ function findBinary(name) {
   return "";
 }
 
-// Kyutai Pocket TTS is the primary engine. pico2wave is the light fallback;
-// eSpeak has been removed entirely.
+// Kyutai Pocket TTS is the primary engine. VoiceStudio can be selected
+// explicitly for its local HTTP speech API, and pico2wave is the light
+// fallback; eSpeak has been removed entirely.
+function voiceStudioBaseUrl() {
+  for (const key of [
+    "VOICESTUDIO_API_BASE",
+    "VOICESTUDIO_BASE_URL",
+    "OMNIVOICE_API_BASE",
+  ]) {
+    const value = String(process.env[key] || "").trim().replace(/\/+$/, "");
+    if (value) return value;
+  }
+  return "http://127.0.0.1:3900";
+}
+
 function resolveTtsEngine(cfg, scope = "avatar") {
   const prefix = scope === "chat" ? "chat" : "avatar";
   const requested = String(
@@ -1195,8 +1216,19 @@ function resolveTtsEngine(cfg, scope = "avatar") {
   );
   const pocket = findBinary("pocket-tts") || findBinary("pocket_tts");
   const pico = findBinary("pico2wave");
+  const voiceStudio = findBinary("voicestudio");
   if (requested === "pocket" || requested === "pocket-cpu") {
     if (pocket) return { engine: requested, bin: pocket };
+  }
+  if (requested === "voicestudio") {
+    if (voiceStudio) return { engine: "voicestudio", bin: voiceStudio };
+    if (
+      ["VOICESTUDIO_API_BASE", "VOICESTUDIO_BASE_URL", "OMNIVOICE_API_BASE"].some(
+        (key) => String(process.env[key] || "").trim()
+      )
+    ) {
+      return { engine: "voicestudio", bin: voiceStudioBaseUrl() };
+    }
   }
   if (requested === "pico2wave" && pico) {
     return { engine: "pico2wave", bin: pico };
@@ -1331,6 +1363,92 @@ function synthesizePocket(bin, text, voice, cpu = false) {
   });
 }
 
+function voiceStudioVoiceId(value) {
+  const voice = String(value || "").trim();
+  if (voice.startsWith("voicestudio:")) {
+    return voice.slice("voicestudio:".length).trim() || "default";
+  }
+  if (!voice || voice === "default" || voice === "auto" || voice === "alba") {
+    return "default";
+  }
+  return "default";
+}
+
+function synthesizeVoiceStudio(text, voice) {
+  return new Promise((resolve, reject) => {
+    let url;
+    try {
+      url = new URL("/v1/audio/speech", voiceStudioBaseUrl());
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    const payload = Buffer.from(
+      JSON.stringify({
+        model: "tts-1",
+        input: String(text || "").slice(0, 4000),
+        voice: voiceStudioVoiceId(voice),
+        response_format: "wav",
+        speed: 1.0,
+      }),
+      "utf8"
+    );
+    const headers = {
+      "Content-Type": "application/json",
+      Accept: "audio/wav",
+      "Content-Length": payload.length,
+    };
+    const apiKey = String(
+      process.env.VOICESTUDIO_API_KEY || process.env.OMNIVOICE_API_KEY || ""
+    ).trim();
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const client = url.protocol === "https:" ? https : http;
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (ttsProc === req) ttsProc = null;
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const req = client.request(url, { method: "POST", headers }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("end", () => {
+        const audio = Buffer.concat(chunks);
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          let detail = audio.toString("utf8").slice(0, 400);
+          try {
+            const parsed = JSON.parse(audio.toString("utf8"));
+            detail =
+              (parsed.error && parsed.error.message) ||
+              parsed.detail ||
+              detail;
+          } catch {
+            /* plain text error */
+          }
+          finish(
+            new Error(`VoiceStudio exited with ${res.statusCode}: ${detail}`)
+          );
+          return;
+        }
+        if (!audio || audio.length < 44) {
+          finish(new Error("VoiceStudio returned empty speech audio"));
+          return;
+        }
+        finish(null, audio);
+      });
+      res.on("error", (error) => finish(error));
+    });
+    ttsProc = req;
+    req.on("error", (error) => finish(error));
+    req.on("close", () => {
+      if (ttsProc === req && settled) ttsProc = null;
+    });
+    req.end(payload);
+  });
+}
+
 function wavDurationMs(buffer) {
   try {
     if (buffer.length < 44 || buffer.toString("ascii", 0, 4) !== "RIFF") return 0;
@@ -1413,7 +1531,8 @@ function stopSpeaking() {
   ttsToken += 1;
   if (ttsProc) {
     try {
-      ttsProc.kill();
+      if (typeof ttsProc.kill === "function") ttsProc.kill();
+      else if (typeof ttsProc.destroy === "function") ttsProc.destroy();
     } catch {
       /* ignore */
     }
@@ -1600,12 +1719,14 @@ async function speakText(raw) {
     const [wav, timings] = await Promise.all([
       target.engine === "pico2wave"
         ? synthesizePico(target.bin, text, voice)
-        : synthesizePocket(
-            target.bin,
-            text,
-            voice,
-            target.engine === "pocket-cpu"
-          ),
+        : target.engine === "voicestudio"
+          ? synthesizeVoiceStudio(text, voice)
+          : synthesizePocket(
+              target.bin,
+              text,
+              voice,
+              target.engine === "pocket-cpu"
+            ),
       readWordTimings(text, voice),
     ]);
     if (token !== ttsToken) return;
@@ -2867,6 +2988,7 @@ function createWindow() {
 
   const query = new URLSearchParams({ mode, model });
   if (preview) query.set("preview", "1");
+  if (nativeChat) query.set("native-chat", "1");
   query.set("bg", embedBg);
   query.set("transparent", transparent ? "1" : "0");
   if (backgroundImage) query.set("background-image", backgroundImage);

@@ -35,8 +35,9 @@ echo "Installing Rosark from $REPO ($MODE → $PREFIX)"
 # Executables
 install_path "$REPO/src/rosark/rosark" "$BIN/rosark"
 install_path "$REPO/src/rosark-gtk/rosark-gtk" "$BIN/rosark-gtk"
+install_path "$REPO/src/rosark-qt/rosark-qt" "$BIN/rosark-qt"
 install_path "$REPO/src/rosark-tray/rosark-tray" "$BIN/rosark-tray"
-chmod +x "$BIN/rosark" "$BIN/rosark-gtk" "$BIN/rosark-tray"
+chmod +x "$BIN/rosark" "$BIN/rosark-gtk" "$BIN/rosark-qt" "$BIN/rosark-tray"
 
 # Runtime resources
 install_path "$REPO/VERSION" "$DATA/VERSION"

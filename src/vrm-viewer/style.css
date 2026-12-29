@@ -773,8 +773,11 @@ body.embed-mode .grip {
 body.preview-mode .chatbar,
 body.preview-mode .chatlog,
 body.preview-mode .chrome,
-body.preview-mode .grip {
+body.preview-mode .grip,
+body.native-chat .chatbar,
+body.native-chat .chat-empty {
   display: none !important;
+  pointer-events: none !important;
 }
 
 body.embed-mode .chatbar {

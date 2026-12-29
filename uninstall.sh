@@ -16,7 +16,7 @@ remove_path() {
   fi
 }
 
-for f in "$BIN/rosark" "$BIN/rosark-gtk" "$BIN/rosark-tray"; do
+for f in "$BIN/rosark" "$BIN/rosark-gtk" "$BIN/rosark-qt" "$BIN/rosark-tray"; do
   remove_path "$f"
 done
 remove_path "$DATA/VERSION"

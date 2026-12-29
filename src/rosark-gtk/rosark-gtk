@@ -23,6 +23,7 @@ import difflib
 import glob
 import hashlib
 import html
+import io
 import ipaddress
 import json
 import math
@@ -199,6 +200,100 @@ if not os.path.exists(ROSARK):
 TRAY = os.path.join(_SRC_ROOT, "rosark-tray", "rosark-tray")
 if not os.path.exists(TRAY):
     TRAY = os.path.join(_SYSTEM_PREFIX, "bin", "rosark-tray")
+QT_GUI = os.path.join(_SRC_ROOT, "rosark-qt", "rosark-qt")
+if not os.path.exists(QT_GUI):
+    QT_GUI = shutil.which("rosark-qt") or os.path.join(_SYSTEM_PREFIX, "bin", "rosark-qt")
+
+UI_TOOLKIT_MODES = ("auto", "gtk", "qt")
+UI_TOOLKIT_LABELS = ("Auto detect", "GTK 4", "Qt 6")
+UI_TOOLKIT_QT_MARKERS = (
+    "kde", "plasma", "lxqt", "deepin", "dde", "trinity", "tde", "ukui", "qt",
+)
+UI_TOOLKIT_GTK_MARKERS = (
+    "gnome", "unity", "cinnamon", "mate", "xfce", "budgie", "pantheon",
+    "cosmic", "gtk", "ubuntu", "x-cinnamon",
+)
+
+
+def normalize_ui_toolkit(value):
+    text = str(value or "").strip().lower().replace("_", " ").replace("-", " ")
+    if text in ("qt", "qt 6", "qt6"):
+        return "qt"
+    if text in ("gtk", "gtk 4", "gtk4"):
+        return "gtk"
+    if text in ("auto", "auto detect", "autodetect", "automatic", ""):
+        return "auto"
+    return "auto"
+
+
+def desktop_environment_name(env=None):
+    env = os.environ if env is None else env
+    for key in (
+        "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION",
+        "GDMSESSION",
+    ):
+        value = str(env.get(key) or "").strip()
+        if value:
+            return value
+    return "unknown desktop"
+
+
+def detect_desktop_ui_toolkit(env=None):
+    """Pick the desktop's native toolkit from the current session.
+
+    Qt-based desktops (KDE Plasma, LXQt, Deepin, …) prefer Qt. GTK-based
+    desktops (GNOME, Cinnamon, MATE, Xfce, Budgie, …) prefer GTK. The
+    highest-priority environment key that names a known desktop decides, so
+    stale secondary session variables never outvote XDG_CURRENT_DESKTOP.
+    """
+    env = os.environ if env is None else env
+    for key in (
+        "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION", "GDMSESSION",
+    ):
+        raw = str(env.get(key) or "").strip().lower()
+        if not raw:
+            continue
+        tokens = [part for part in re.split(r"[^a-z0-9]+", raw) if part]
+        qt_match = any(
+            any(token == marker or token.startswith(marker) for marker in UI_TOOLKIT_QT_MARKERS)
+            for token in tokens
+        )
+        gtk_match = any(
+            any(token == marker or token.startswith(marker) for marker in UI_TOOLKIT_GTK_MARKERS)
+            for token in tokens
+        )
+        if qt_match or gtk_match:
+            return "qt" if qt_match and not gtk_match else "gtk"
+    if str(env.get("KDE_FULL_SESSION") or "").strip():
+        return "qt"
+    if str(env.get("GNOME_DESKTOP_SESSION_ID") or "").strip():
+        return "gtk"
+    return "gtk"
+
+
+def resolve_ui_toolkit(cfg=None, qt_available=True, env=None):
+    """Resolve the configured toolkit after env overrides and auto-detection."""
+    env = os.environ if env is None else env
+    forced = normalize_ui_toolkit(env.get("ROSARK_UI_TOOLKIT"))
+    if forced in ("gtk", "qt"):
+        mode = forced
+    else:
+        mode = normalize_ui_toolkit((cfg or {}).get("ui_toolkit"))
+        if mode == "auto":
+            mode = detect_desktop_ui_toolkit(env)
+    if mode == "qt" and not qt_available:
+        return "gtk"
+    return mode
+
+
+def env_without_ui_override(env=None):
+    """Return an environment copy without a forced ROSARK_UI_TOOLKIT."""
+    source = dict(os.environ if env is None else env)
+    source.pop("ROSARK_UI_TOOLKIT", None)
+    return source
+
+
 OPENCODE_DB = os.path.join(HOME, ".local/share/opencode/opencode.db")
 LM_CONVERSATIONS = os.path.join(HOME, ".lmstudio/conversations")
 LU_INDEXEDDB_ROOT = os.path.join(
@@ -534,6 +629,14 @@ TTS_VOICE_OPTIONS = [
     ("Automatic · best available", "auto"),
     *POCKET_BUILTIN_VOICES,
 ]
+PICO_VOICE_OPTIONS = [
+    ("English (US)", "en-US"),
+    ("English (UK)", "en-GB"),
+    ("German", "de-DE"),
+    ("Spanish", "es-ES"),
+    ("French", "fr-FR"),
+    ("Italian", "it-IT"),
+]
 
 
 def pocket_voice_files():
@@ -611,14 +714,237 @@ def pocket_pack_language(path):
     return ""
 TTS_VOICES = [voice for _label, voice in TTS_VOICE_OPTIONS]
 
-# TTS engines. Kyutai Pocket TTS is the primary engine. pico2wave is kept as
-# a light optional fallback; eSpeak has been removed entirely.
+# TTS engines. Kyutai Pocket TTS is the primary engine. VoiceStudio is an
+# optional local engine served by its own desktop backend, and pico2wave stays
+# as a light optional fallback; eSpeak has been removed entirely.
 TTS_ENGINE_OPTIONS = [
     ("Auto — best installed engine", "auto"),
     ("Kyutai Pocket TTS", "pocket"),
     ("Kyutai Pocket TTS (CPU)", "pocket-cpu"),
+    ("VoiceStudio", "voicestudio"),
     ("pico2wave", "pico2wave"),
 ]
+
+VOICESTUDIO_VOICE_PREFIX = "voicestudio:"
+_VOICESTUDIO_HEALTH_CACHE = {"at": 0.0, "ok": False, "version": ""}
+_VOICESTUDIO_PROFILES_CACHE = {"at": 0.0, "profiles": []}
+
+
+def voicestudio_base_url(env=None):
+    """Return the local (or overridden) VoiceStudio backend base URL."""
+    env = os.environ if env is None else env
+    for key in (
+        "VOICESTUDIO_API_BASE",
+        "VOICESTUDIO_BASE_URL",
+        "OMNIVOICE_API_BASE",
+    ):
+        value = str(env.get(key) or "").strip().rstrip("/")
+        if value:
+            return value
+    return "http://127.0.0.1:3900"
+
+
+def voicestudio_api_key(env=None):
+    env = os.environ if env is None else env
+    for key in ("VOICESTUDIO_API_KEY", "OMNIVOICE_API_KEY"):
+        value = str(env.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def voicestudio_binary():
+    return shutil.which("voicestudio") or ""
+
+
+def voicestudio_backend_available(timeout=0.4, force=False):
+    """True when VoiceStudio's local HTTP backend answers its health check."""
+    now = time.monotonic()
+    if not force and now - float(_VOICESTUDIO_HEALTH_CACHE["at"]) < 2.0:
+        return bool(_VOICESTUDIO_HEALTH_CACHE["ok"])
+    ok = False
+    version = ""
+    try:
+        request = urllib.request.Request(
+            voicestudio_base_url() + "/health",
+            headers={"Accept": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read(4096).decode("utf-8", "replace") or "{}")
+        ok = str(payload.get("status") or "").lower() in ("ok", "healthy", "ready")
+        version = str(payload.get("version") or "")
+    except Exception:  # noqa: BLE001
+        ok = False
+    _VOICESTUDIO_HEALTH_CACHE.update(
+        {"at": now, "ok": ok, "version": version}
+    )
+    return ok
+
+
+def voicestudio_profiles(timeout=0.5, force=False):
+    """Return [(id, name), ...] for saved VoiceStudio voice profiles."""
+    now = time.monotonic()
+    if not force and now - float(_VOICESTUDIO_PROFILES_CACHE["at"]) < 5.0:
+        return list(_VOICESTUDIO_PROFILES_CACHE["profiles"])
+    profiles = []
+    if voicestudio_backend_available(timeout=timeout):
+        try:
+            headers = {"Accept": "application/json"}
+            key = voicestudio_api_key()
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            request = urllib.request.Request(
+                voicestudio_base_url() + "/profiles", headers=headers
+            )
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                payload = json.loads(
+                    response.read().decode("utf-8", "replace") or "[]"
+                )
+            items = payload if isinstance(payload, list) else payload.get("profiles") or []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                ident = str(item.get("id") or "").strip()
+                if not ident:
+                    continue
+                name = str(item.get("name") or ident).strip() or ident
+                profiles.append((ident, name))
+        except Exception:  # noqa: BLE001
+            profiles = []
+    _VOICESTUDIO_PROFILES_CACHE.update({"at": now, "profiles": profiles})
+    return list(profiles)
+
+
+def voicestudio_voice_options():
+    """Selectable VoiceStudio voices (profile entries plus the engine default)."""
+    if not (voicestudio_binary() or voicestudio_backend_available()):
+        return []
+    options = [("VoiceStudio · Default voice", VOICESTUDIO_VOICE_PREFIX + "default")]
+    seen = {"default"}
+    for ident, name in voicestudio_profiles():
+        if ident in seen:
+            continue
+        seen.add(ident)
+        options.append((
+            f"VoiceStudio · {name}",
+            VOICESTUDIO_VOICE_PREFIX + ident,
+        ))
+    return options
+
+
+def voicestudio_voice_id(voice):
+    """Translate a Rosark voice selection to a VoiceStudio voice id."""
+    value = str(voice or "").strip()
+    if value.startswith(VOICESTUDIO_VOICE_PREFIX):
+        value = value[len(VOICESTUDIO_VOICE_PREFIX):].strip()
+        return value or "default"
+    if not value or value.lower() in ("auto", "alba", "default"):
+        return "default"
+    expanded = os.path.expanduser(value)
+    if os.path.isfile(expanded):
+        return "default"
+    for ident, name in voicestudio_profiles():
+        if value in (ident, name):
+            return ident
+    return "default"
+
+
+def voicestudio_split_text(text, limit=3900):
+    """Split long speech into API-sized chunks at sentence/word boundaries."""
+    value = str(text or "").strip()
+    if len(value) <= limit:
+        return [value] if value else []
+    chunks = []
+    while len(value) > limit:
+        window = value[:limit]
+        cut = max(
+            window.rfind(". "),
+            window.rfind("! "),
+            window.rfind("? "),
+            window.rfind("; "),
+            window.rfind("\n"),
+        )
+        if cut < limit // 2:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+        else:
+            cut += 1
+        piece = value[:cut].strip()
+        if piece:
+            chunks.append(piece)
+        value = value[cut:].strip()
+    if value:
+        chunks.append(value)
+    return chunks
+
+
+def voicestudio_synthesize(text, out_path, voice="default", timeout=600):
+    """Synthesize spoken text through VoiceStudio's local OpenAI-style API."""
+    base = voicestudio_base_url()
+    if not voicestudio_backend_available(timeout=1.0, force=True):
+        raise RuntimeError(
+            "VoiceStudio's local service is not reachable at " + base
+            + " — open VoiceStudio and try again."
+        )
+    voice_id = voicestudio_voice_id(voice)
+    chunks = voicestudio_split_text(text)
+    if not chunks:
+        raise RuntimeError("No text to speak")
+    headers = {"Content-Type": "application/json", "Accept": "audio/wav"}
+    key = voicestudio_api_key()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    frames = []
+    params = None
+    for chunk in chunks:
+        payload = json.dumps(
+            {
+                "model": "tts-1",
+                "input": chunk,
+                "voice": voice_id,
+                "response_format": "wav",
+                "speed": 1.0,
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            base + "/v1/audio/speech", data=payload, headers=headers, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                audio = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                raw = exc.read().decode("utf-8", "replace")
+                parsed = json.loads(raw or "{}")
+                detail = str(
+                    (parsed.get("error") or {}).get("message")
+                    if isinstance(parsed.get("error"), dict)
+                    else parsed.get("detail") or raw
+                )
+            except Exception:  # noqa: BLE001
+                detail = str(exc)
+            raise RuntimeError(f"VoiceStudio request failed: {detail or exc}") from exc
+        if len(audio) < 44:
+            raise RuntimeError("VoiceStudio returned empty audio")
+        try:
+            with wave.open(io.BytesIO(audio), "rb") as reader:
+                current = (reader.getnchannels(), reader.getsampwidth(), reader.getframerate())
+                data = reader.readframes(reader.getnframes())
+        except (wave.Error, EOFError) as exc:
+            raise RuntimeError("VoiceStudio returned invalid WAV audio") from exc
+        if params is None:
+            params = current
+        elif current != params:
+            raise RuntimeError("VoiceStudio changed audio format between chunks")
+        frames.append(data)
+    with wave.open(out_path, "wb") as writer:
+        writer.setnchannels(params[0])
+        writer.setsampwidth(params[1])
+        writer.setframerate(params[2])
+        writer.writeframes(b"".join(frames))
+
 
 # whisper.cpp model used for the optional voice-input microphone.
 STT_MODEL_CANDIDATES = [
@@ -915,11 +1241,15 @@ def transcribe_audio(path, timeout=90, model=None, server_args=None):
 
 
 def tts_engine_binary(engine):
-    """Return the executable used by a TTS engine, or '' when unavailable."""
+    """Return the executable/service handle used by a TTS engine, or ''."""
     if engine == "pico2wave":
         return shutil.which("pico2wave") or ""
     if engine in ("pocket", "pocket-cpu"):
         return pocket_tts_binary()
+    if engine == "voicestudio":
+        if voicestudio_backend_available():
+            return voicestudio_base_url()
+        return voicestudio_binary()
     return ""
 
 
@@ -928,13 +1258,18 @@ def tts_resolve_engine(cfg, engine_key="tts_engine"):
     requested = str(cfg.get(engine_key) or cfg.get("tts_engine") or "auto")
     pico = tts_engine_binary("pico2wave")
     pocket = pocket_tts_binary()
+    voicestudio = tts_engine_binary("voicestudio")
     if requested in ("pocket", "pocket-cpu") and pocket:
         return requested
+    if requested == "voicestudio" and voicestudio:
+        return "voicestudio"
     if requested == "pico2wave" and pico:
         return "pico2wave"
     if requested == "auto":
         if pocket:
             return "pocket"
+        if voicestudio_backend_available():
+            return "voicestudio"
         if pico:
             return "pico2wave"
     return "pico2wave" if pico else ""
@@ -1346,6 +1681,7 @@ DEFAULT_CONFIG = {
     "max_tokens": 8192,
     "theme": "system",
     "accent": "blue",
+    "ui_toolkit": "auto",
     "custom_dark": True,
     "avatar_path": "",
     # User-chosen avatar restored at startup / on exit. Empty means “keep the
@@ -15724,6 +16060,88 @@ class MainWindow(Adw.ApplicationWindow):
         save_config(self.cfg)
         self._apply_theme()
 
+    def _interface_subtitle(self):
+        mode = normalize_ui_toolkit(self.cfg.get("ui_toolkit"))
+        resolved = resolve_ui_toolkit(
+            self.cfg, qt_available=os.path.isfile(QT_GUI)
+        )
+        desktop = desktop_environment_name()
+        resolved_label = "Qt 6" if resolved == "qt" else "GTK 4"
+        if mode == "auto":
+            return f"Auto detect · {desktop} → {resolved_label}"
+        return f"{UI_TOOLKIT_LABELS[UI_TOOLKIT_MODES.index(mode)]} · {desktop}"
+
+    def _sync_interface_row(self):
+        row = getattr(self, "interface_row", None)
+        if row is None:
+            return
+        mode = normalize_ui_toolkit(self.cfg.get("ui_toolkit"))
+        previous_guard = getattr(self, "_guard", False)
+        try:
+            self._guard = True
+            row.set_selected(UI_TOOLKIT_MODES.index(mode))
+            row.set_subtitle(self._interface_subtitle())
+        except (AttributeError, TypeError):
+            pass
+        finally:
+            self._guard = previous_guard
+
+    def _start_qt_interface(self):
+        if not os.path.isfile(QT_GUI):
+            self._alert(
+                "Qt interface unavailable",
+                "The Qt GUI was not found next to the GTK app. " + QT_GUI,
+            )
+            return False
+        try:
+            subprocess.Popen(
+                [QT_GUI],
+                env=env_without_ui_override(),
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self._alert("Qt interface failed to start", str(exc))
+            return False
+        return True
+
+    def _on_interface_selected(self, row, _pspec):
+        if getattr(self, "_guard", False):
+            return
+        try:
+            index = int(row.get_selected())
+        except (AttributeError, TypeError, ValueError):
+            index = 0
+        mode = UI_TOOLKIT_MODES[max(0, min(len(UI_TOOLKIT_MODES) - 1, index))]
+        previous = normalize_ui_toolkit(self.cfg.get("ui_toolkit"))
+        if mode == previous:
+            return
+        qt_available = os.path.isfile(QT_GUI)
+        resolved = resolve_ui_toolkit(
+            self.cfg | {"ui_toolkit": mode},
+            qt_available=qt_available,
+            env=env_without_ui_override(),
+        )
+        if mode == "qt" and not qt_available:
+            self._alert(
+                "Qt interface unavailable",
+                "The Qt GUI was not found next to the GTK app. " + QT_GUI,
+            )
+            self._sync_interface_row()
+            return
+        self.cfg["ui_toolkit"] = mode
+        save_config(self.cfg)
+        if resolved == "qt":
+            if not self._start_qt_interface():
+                self.cfg["ui_toolkit"] = previous
+                save_config(self.cfg)
+                self._sync_interface_row()
+                return
+            self._quit_application()
+            return
+        self._sync_interface_row()
+
     def _apply_theme(self):
         if self._applying_theme:
             return
@@ -18830,9 +19248,21 @@ class MainWindow(Adw.ApplicationWindow):
         )
         return row
 
-    def _voice_option_list(self):
-        """All selectable voices: built-ins, local clips, Locally Uncensored."""
-        options = list(TTS_VOICE_OPTIONS)
+    def _voice_engine_for_key(self, engine_key):
+        return str(
+            self.cfg.get(engine_key)
+            or self.cfg.get("tts_engine")
+            or "auto"
+        ).strip().lower()
+
+    def _voice_option_list(self, engine=None):
+        """Selectable voices filtered to the selected speech engine.
+
+        Auto keeps every engine's voices visible; a specific engine only
+        lists voices that belong to it.
+        """
+        engine = str(engine if engine is not None else "auto").strip().lower()
+        options = []
 
         def add(label, value):
             if not value:
@@ -18841,29 +19271,74 @@ class MainWindow(Adw.ApplicationWindow):
                 return
             options.append((label, value))
 
-        # Conditioning clips dropped into the Pocket voice folders.
-        for voice in pocket_voice_files():
-            add(f"Pocket clip · {os.path.basename(voice)}", voice)
-        # Locally Uncensored's Pocket TTS library (eve, anna, mary, ...).
-        for voice in sorted(lu_voice_files(), key=lu_voice_label):
-            add(f"Locally Uncensored · {lu_voice_label(voice)}", voice)
-        # Anything its HTTP API advertises but we did not find on disk.
-        for voice in lu_voice_options(self.cfg):
-            if os.path.isfile(voice):
+        def add_pico(prefix=""):
+            for label, value in PICO_VOICE_OPTIONS:
+                add(f"{prefix}{label}", value)
+
+        def add_pocket():
+            for label, value in TTS_VOICE_OPTIONS:
+                add(label, value)
+            # Conditioning clips dropped into the Pocket voice folders.
+            for voice in pocket_voice_files():
+                add(f"Pocket clip · {os.path.basename(voice)}", voice)
+            # Locally Uncensored's Pocket TTS library (eve, anna, mary, ...).
+            for voice in sorted(lu_voice_files(), key=lu_voice_label):
                 add(f"Locally Uncensored · {lu_voice_label(voice)}", voice)
-            else:
-                add(f"Locally Uncensored · {voice}", voice)
+            # Anything its HTTP API advertises but we did not find on disk.
+            for voice in lu_voice_options(self.cfg):
+                if os.path.isfile(voice):
+                    add(f"Locally Uncensored · {lu_voice_label(voice)}", voice)
+                else:
+                    add(f"Locally Uncensored · {voice}", voice)
+
+        def add_voicestudio():
+            entries = voicestudio_voice_options()
+            if not entries:
+                entries = [
+                    (
+                        "VoiceStudio · Default voice",
+                        VOICESTUDIO_VOICE_PREFIX + "default",
+                    )
+                ]
+            for label, value in entries:
+                add(label, value)
+
+        if engine == "auto":
+            add_pocket()
+            add_voicestudio()
+            add_pico("pico2wave · ")
+        elif engine in ("pocket", "pocket-cpu"):
+            add_pocket()
+        elif engine == "voicestudio":
+            add_voicestudio()
+        elif engine == "pico2wave":
+            add("Automatic · English (US)", "auto")
+            add_pico()
+        else:
+            add_pocket()
+            add_voicestudio()
+            add_pico("pico2wave · ")
         return options
 
-    def _populate_voice_dropdown(self, dropdown, key, options=None):
-        options = options or self._voice_option_list()
+    def _populate_voice_dropdown(
+        self, dropdown, key, options=None, sync_missing=False
+    ):
+        if options is None:
+            engine_key = getattr(dropdown, "_engine_key", None)
+            if engine_key:
+                engine = self._voice_engine_for_key(engine_key)
+            else:
+                engine = "auto"
+            options = self._voice_option_list(engine)
         current = str(
             self.cfg.get(key) or self.cfg.get("tts_voice") or "alba"
         )
         index = 0
+        matched = False
         for position, (_label, voice) in enumerate(options):
             if voice == current:
                 index = position
+                matched = True
                 break
         # Replacing the model emits notify::selected for index 0; ignore that
         # transient value so a rescan never changes the saved voice.
@@ -18876,13 +19351,18 @@ class MainWindow(Adw.ApplicationWindow):
         finally:
             dropdown._refreshing = False
         dropdown._voice_options = options
+        if sync_missing and not matched and options:
+            self.cfg[key] = options[0][1]
+            save_config(self.cfg)
         return options
 
     def _tts_voice_setting_row(self, key, title, subtitle, engine_key=None):
         row = SettingsSelectRow()
         row.set_title(title)
         row.set_subtitle(subtitle)
-        options = self._voice_option_list()
+        engine_key = engine_key or "tts_engine"
+        engine = self._voice_engine_for_key(engine_key)
+        options = self._voice_option_list(engine)
         row.set_model(
             Gtk.StringList.new([label for label, _voice in options])
         )
@@ -18904,7 +19384,7 @@ class MainWindow(Adw.ApplicationWindow):
         test_btn.set_tooltip_text("Test this engine and voice")
         test_btn.connect(
             "clicked",
-            lambda *_a, k=key, e=engine_key or "tts_engine": self._test_tts_voice(
+            lambda *_a, k=key, e=engine_key: self._test_tts_voice(
                 k, e
             ),
         )
@@ -18920,22 +19400,46 @@ class MainWindow(Adw.ApplicationWindow):
         row.add_suffix(test_btn)
         row.add_suffix(refresh_btn)
         row._voice_key = key
+        row._voice_engine_key = engine_key
+        row._engine_key = engine_key
         row._voice_dropdown = row
         row._voice_options = options
+        if not hasattr(self, "_tts_voice_rows"):
+            self._tts_voice_rows = {}
+        self._tts_voice_rows[engine_key] = row
         return row
 
     def _rescan_voices(self, dropdown, key):
         # Drop the API cache so a newly installed or downloaded voice appears.
         _LU_VOICE_CACHE["at"] = 0.0
         _LU_VOICE_CACHE["voices"] = []
+        _VOICESTUDIO_PROFILES_CACHE["at"] = 0.0
+        _VOICESTUDIO_HEALTH_CACHE["at"] = 0.0
         before = len(getattr(dropdown, "_voice_options", []))
-        options = self._populate_voice_dropdown(dropdown, key)
+        engine_key = getattr(dropdown, "_voice_engine_key", None)
+        options = self._voice_option_list(
+            self._voice_engine_for_key(engine_key) if engine_key else "auto"
+        )
+        options = self._populate_voice_dropdown(dropdown, key, options)
         added = max(0, len(options) - before)
         if added:
             self.toast(f"Found {added} new voice(s)")
         else:
             self.toast("Voice list refreshed")
         return False
+
+    def _refresh_voice_row_for_engine(self, engine_key, engine):
+        rows = getattr(self, "_tts_voice_rows", {})
+        row = rows.get(engine_key)
+        if row is None:
+            return
+        voice_key = getattr(row, "_voice_key", "")
+        if not voice_key:
+            return
+        options = self._voice_option_list(engine)
+        self._populate_voice_dropdown(
+            row, voice_key, options=options, sync_missing=True
+        )
 
     def _on_scoped_tts_engine(self, key, row):
         if self._guard:
@@ -18945,8 +19449,9 @@ class MainWindow(Adw.ApplicationWindow):
             engine = TTS_ENGINE_OPTIONS[index][1]
             self.cfg[key] = engine
             save_config(self.cfg)
+            self._refresh_voice_row_for_engine(key, engine)
             label = TTS_ENGINE_OPTIONS[index][0]
-            if engine in ("pico2wave", "pocket", "pocket-cpu") and not tts_engine_binary(engine):
+            if engine in ("pico2wave", "pocket", "pocket-cpu", "voicestudio") and not tts_engine_binary(engine):
                 self._alert(
                     "Speech engine unavailable",
                     f"{label} is not installed — another engine will be used.",
@@ -20402,7 +20907,7 @@ class MainWindow(Adw.ApplicationWindow):
             if announce_errors:
                 self._alert(
                     "Speech unavailable",
-                    "Install Kyutai Pocket TTS to speak replies.",
+                    "Install Kyutai Pocket TTS, VoiceStudio or pico2wave to speak replies.",
                 )
             if label is not None:
                 GLib.idle_add(
@@ -20487,6 +20992,34 @@ class MainWindow(Adw.ApplicationWindow):
                     self.tts_proc = proc
                     proc.wait(timeout=600)
                     if token != self.tts_token or proc.returncode != 0:
+                        return
+                    player = self._tts_player()
+                    if not player:
+                        raise RuntimeError(
+                            "No audio player found (install paplay or ffmpeg)"
+                        )
+                    proc = subprocess.Popen(
+                        [*player, temp_path],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+                    if token != self.tts_token:
+                        proc.terminate()
+                        return
+                    self.tts_proc = proc
+                    proc.wait(timeout=600)
+                elif engine == "voicestudio":
+                    if not voicestudio_binary() and not voicestudio_backend_available():
+                        raise RuntimeError("VoiceStudio is not installed")
+                    fd, temp_path = tempfile.mkstemp(prefix="rosark-tts-", suffix=".wav")
+                    os.close(fd)
+                    if label is not None:
+                        GLib.idle_add(
+                            self._begin_reveal, label, display, starts, total_ms, token
+                        )
+                    voicestudio_synthesize(clean, temp_path, voice)
+                    if token != self.tts_token:
                         return
                     player = self._tts_player()
                     if not player:
@@ -20788,8 +21321,15 @@ class MainWindow(Adw.ApplicationWindow):
                 )
             pocket = pocket_tts_binary()
             pico = tts_engine_binary("pico2wave")
+            voicestudio = tts_engine_binary("voicestudio")
             lines.append(f"Pocket TTS: {pocket or 'not found'}")
             lines.append(f"pico2wave: {pico or 'not found'}")
+            lines.append(
+                "VoiceStudio: "
+                + (voicestudio or "not found")
+                + f" · backend={'ok' if voicestudio_backend_available() else 'down'}"
+                + f" · profiles={len(voicestudio_profiles())}"
+            )
             lines.append(f"Audio player: {' '.join(self._tts_player()) or 'not found'}")
             lines.append(
                 f"Speech active: {self._assistant_speaking()} · "
@@ -24183,6 +24723,27 @@ class MainWindow(Adw.ApplicationWindow):
         self._theme_library_hint = hint
         self._theme_library_hint_group = hint_group
         page.add(hint_group)
+        self.theme_interface_group = Adw.PreferencesGroup(
+            title="Interface",
+            description=(
+                "Globally switch between the GTK 4 and Qt 6 interfaces, or let "
+                "Auto prioritise the toolkit of the detected desktop environment."
+            ),
+        )
+        self.interface_row = SettingsSelectRow()
+        self.interface_row.set_title("Active interface")
+        self.interface_row.set_subtitle(self._interface_subtitle())
+        self.interface_row.set_model(Gtk.StringList.new(list(UI_TOOLKIT_LABELS)))
+        self.interface_row.set_selected(
+            UI_TOOLKIT_MODES.index(
+                normalize_ui_toolkit(self.cfg.get("ui_toolkit"))
+            )
+        )
+        self.interface_row.connect(
+            "notify::selected", self._on_interface_selected
+        )
+        self.theme_interface_group.add(self.interface_row)
+        page.add(self.theme_interface_group)
         self.theme_library_group = Adw.PreferencesGroup(
             title="Themes",
             description=(
@@ -24214,6 +24775,7 @@ class MainWindow(Adw.ApplicationWindow):
         toolbar.set_content(content)
         win.set_content(toolbar)
         self.theme_library_win = win
+        self._sync_interface_row()
         self._theme_library_preview = preview
         self._theme_library_rows = []
         self._theme_library_row_widgets = {}
@@ -24257,6 +24819,8 @@ class MainWindow(Adw.ApplicationWindow):
                 except Exception:  # noqa: BLE001
                     pass
         self.theme_library_win = None
+        self.theme_interface_group = None
+        self.interface_row = None
         self.theme_library_group = None
         self.theme_appearance_group = None
         self.theme_save_row = None
@@ -24579,6 +25143,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _refresh_appearance_controls(self):
         self._guard = True
         try:
+            self._sync_interface_row()
             if hasattr(self, "theme_scheme_row"):
                 self.theme_scheme_row.set_selected(
                     {"system": 0, "light": 1, "dark": 2, "custom": 3}.get(
@@ -34665,8 +35230,10 @@ class MainWindow(Adw.ApplicationWindow):
         details = Gtk.Label()
         details.set_markup(
             "Rosark is a local AI desktop control center for "
-            "running and managing local and API language models, tools, "
-            "MCP servers, voice chat, and customizable VRM avatars.\n\n"
+            "running and managing local and API language models, "
+            "tools, MCP servers, voice chat with wake word and speech, "
+            "sessions, and customizable VRM avatars, themes, movements and "
+            "lighting — with switchable GTK 4 and Qt 6 interfaces.\n\n"
             'By <a href="https://www.landriders7th.com">LandRiders7th</a>'
         )
         details.set_wrap(True)
@@ -35938,6 +36505,22 @@ def main():
 
     minimized = "--minimized" in sys.argv
     sys.argv = [arg for arg in sys.argv if arg != "--minimized"]
+    try:
+        pref_cfg = load_config()
+    except Exception:  # noqa: BLE001
+        pref_cfg = {}
+    qt_available = os.path.isfile(QT_GUI)
+    preferred_toolkit = resolve_ui_toolkit(
+        pref_cfg, qt_available=qt_available
+    )
+    if preferred_toolkit == "qt" and qt_available:
+        qt_argv = [QT_GUI]
+        if minimized:
+            qt_argv.append("--minimized")
+        try:
+            os.execv(QT_GUI, qt_argv)
+        except OSError:
+            pass
     kill_stale_avatars()
     app = App(start_minimized=minimized)
     for sig in (signal.SIGTERM, signal.SIGINT):

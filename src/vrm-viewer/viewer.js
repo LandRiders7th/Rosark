@@ -11,6 +11,9 @@ const BG = params.get("bg") || "";
 // Preview instances back the Avatar/Movement library preview panes and the
 // separate floating preview window. They show the model only, never chat.
 const PREVIEW = params.get("preview") === "1";
+// Qt composites its own native chat UI over the offscreen avatar stream, so
+// this renderer instance must output avatar/front layers only.
+const NATIVE_CHAT = params.get("native-chat") === "1";
 let backgroundImage = params.get("background-image") || "";
 const TRANSPARENT = params.get("transparent") !== "0";
 // Background geometry lets the renderer paint the same crop of the program
@@ -77,6 +80,7 @@ document.body.classList.add(
   MODE === "embed" || MODE === "offscreen" ? "embed-mode" : "window-mode"
 );
 if (PREVIEW) document.body.classList.add("preview-mode");
+if (NATIVE_CHAT) document.body.classList.add("native-chat");
 
 function applyBackgroundImage() {
   // The embedded/offscreen renderer is composited over the GTK window, which
@@ -5560,6 +5564,7 @@ function updateChatEmptyState() {
   // feeds Spout2 when its output is active).
   const inChat =
     !PREVIEW &&
+    !NATIVE_CHAT &&
     !spout2OutputActive &&
     (MODE === "embed" || MODE === "offscreen");
   const hasMessages = Boolean(
