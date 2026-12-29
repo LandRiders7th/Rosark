@@ -25,9 +25,10 @@ set -uo pipefail
 # from the real script location first (so a symlinked entry still finds the
 # repo), then fall back to the classic ~/.local install.
 _REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+_VERSION_FILE="$(cd "$_REPO_DIR/.." && pwd)/VERSION"
 VERSION=""
-[[ -f "$_REPO_DIR/VERSION" ]] && IFS= read -r VERSION < "$_REPO_DIR/VERSION"
-VERSION="${VERSION:-1.0}"
+[[ -f "$_VERSION_FILE" ]] && IFS= read -r VERSION < "$_VERSION_FILE"
+VERSION="${VERSION:-0.214.45}"
 _SYSTEM_PREFIX="$HOME/.local"
 LM_HOST="${LM_HOST:-127.0.0.1}"
 LM_PORT="${LM_PORT:-1111}"

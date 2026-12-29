@@ -1,0 +1,85 @@
+name: Publish AUR package
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-aur-rosark
+  cancel-in-progress: false
+
+jobs:
+  publish-aur:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare AUR package files
+        id: package
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          pkgver="${version}.r$(git rev-list --count HEAD).g$(git rev-parse --short HEAD)"
+          staging="$RUNNER_TEMP/aur-rosark"
+          rm -rf "$staging"
+          mkdir -p "$staging"
+          cp packaging/aur/PKGBUILD "$staging/PKGBUILD"
+          sed -i "s/^pkgver=.*/pkgver=${pkgver}/" "$staging/PKGBUILD"
+          bash scripts/aur-srcinfo.sh "$staging/PKGBUILD" > "$staging/.SRCINFO"
+          echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
+          echo "staging=$staging" >> "$GITHUB_OUTPUT"
+
+      - name: Push to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          PKGVER: ${{ steps.package.outputs.pkgver }}
+          STAGING: ${{ steps.package.outputs.staging }}
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "::error::Missing repository secret AUR_SSH_PRIVATE_KEY (contents of ~/.ssh/aur)"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519 aur.archlinux.org > ~/.ssh/known_hosts 2>/dev/null
+          cat > ~/.ssh/config <<'SSHCONFIG'
+          Host aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/aur
+            IdentitiesOnly yes
+          SSHCONFIG
+          chmod 600 ~/.ssh/config
+
+          aur_url="ssh://aur@aur.archlinux.org/rosark.git"
+          repo="$RUNNER_TEMP/aur-repo"
+          rm -rf "$repo"
+          if git clone --branch master "$aur_url" "$repo" 2>/dev/null; then
+            cd "$repo"
+          else
+            rm -rf "$repo"
+            git init -b master "$repo"
+            cd "$repo"
+            git remote add origin "$aur_url"
+          fi
+
+          git config user.name "Rosark Updates"
+          git config user.email "LandRiders7th@users.noreply.github.com"
+          cp "$STAGING/PKGBUILD" PKGBUILD
+          cp "$STAGING/.SRCINFO" .SRCINFO
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR is already up to date."
+            exit 0
+          fi
+          git commit -m "Update rosark to ${PKGVER}"
+          git push origin master
