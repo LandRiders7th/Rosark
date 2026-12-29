@@ -2,7 +2,7 @@
   <img src="share/icons/hicolor/256x256/apps/io.github.rosark.Rosark.png" alt="Rosark logo" width="200">
 </p>
 
-# Rosark
+# Rosark - Open Beta
 
 A local desktop control center for AI models, tools, MCP servers, chat and
 avatars.
