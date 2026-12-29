@@ -108,7 +108,7 @@ def _load_core():
 
 
 core = _load_core()
-APP_VERSION = str(getattr(core, "APP_VERSION", "1.0"))
+APP_VERSION = str(getattr(core, "APP_VERSION", "0.1.2"))
 ICON_PATH = _first_existing(
     list(_asset_paths("share/icons/hicolor/256x256/apps/io.github.rosark.Rosark.png"))
     + list(_asset_paths("share/icons/hicolor/scalable/apps/io.github.rosark.Rosark.svg"))

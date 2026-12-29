@@ -118,7 +118,7 @@ def _read_app_version():
             continue
         if value:
             return value[:40]
-    return "1.0"
+    return "0.1.2"
 
 
 APP_VERSION = _read_app_version()
@@ -36125,7 +36125,7 @@ def cli_factory_reset():
     except Exception:  # noqa: BLE001
         pass
     reset_state_files()
-    return {"ok": True, "version": "1.0"}
+    return {"ok": True, "version": APP_VERSION}
 
 
 def _cli_model_choices(data, cfg):
