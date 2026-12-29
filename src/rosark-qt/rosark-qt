@@ -15053,8 +15053,12 @@ class AboutPage(QtWidgets.QWidget):
         card_layout.addWidget(self.logo_label)
         self.title = QtWidgets.QLabel("Rosark")
         self.title.setObjectName("aboutTitle")
+        self.title.setTextFormat(Qt.RichText)
+        self.title.setOpenExternalLinks(True)
+        self.title.setTextInteractionFlags(Qt.TextBrowserInteraction)
         self.title.setAlignment(Qt.AlignCenter)
         self.title.setWordWrap(True)
+        self.title.setToolTip("Open Rosark on GitHub")
         card_layout.addWidget(self.title)
         state = {"count": 0, "last": 0.0}
         self.version = QtWidgets.QLabel(f"Version {APP_VERSION}")
@@ -15173,6 +15177,11 @@ class AboutPage(QtWidgets.QWidget):
             developer_color = core.contrast_fg(settings_bg)
         except Exception:  # noqa: BLE001
             developer_color = "#ffffff"
+        accent = self._state.get("accent", "#3584e4")
+        self.title.setText(
+            '<a href="https://github.com/LandRiders7th/Rosark/" '
+            f'style="color:{accent}; text-decoration:none;">Rosark</a>'
+        )
         self.desc.setText(
             f'<div style="color:{fg};">A Feature packed AI control center for '
             "any Local or Remote Large Language Model [>~0]/"

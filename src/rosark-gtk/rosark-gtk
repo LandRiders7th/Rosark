@@ -35269,11 +35269,19 @@ class MainWindow(Adw.ApplicationWindow):
         icon.set_halign(Gtk.Align.CENTER)
         content.append(icon)
 
-        name = Gtk.Label(label="Rosark")
+        name = Gtk.Label()
         name.add_css_class("about-name")
+        name.set_markup(
+            f'<a href="{ROSARK_GITHUB_URL}/">{GLib.markup_escape_text("Rosark")}</a>'
+        )
+        name.set_tooltip_text("Open Rosark on GitHub")
         name.set_wrap(True)
         name.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         name.set_justify(Gtk.Justification.CENTER)
+        name.connect(
+            "activate-link",
+            lambda _label, uri: (open_external_url(uri), True)[1],
+        )
         content.append(name)
 
         version = Gtk.Label(label=f"Version {APP_VERSION}")
