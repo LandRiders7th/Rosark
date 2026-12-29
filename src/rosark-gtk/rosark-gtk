@@ -83,6 +83,26 @@ ROSARK_GITHUB_URL = "https://github.com/LandRiders7th/Rosark"
 ROSARK_VERSION_URL = (
     "https://raw.githubusercontent.com/LandRiders7th/Rosark/main/VERSION"
 )
+# Donor usernames shown under the creator in About → Special Thanks to:.
+DONOR_CREDITS = [
+    "SB Dope5tar",
+    "hillbillyhippipe",
+    "MrLizard",
+    "Flatlander Woman",
+    "IgnisZAi",
+    "ysalalik0",
+]
+# Distinct readable colors used to color-code donor names in About.
+CREDIT_COLORS = [
+    "#e67e22",
+    "#2e9e4f",
+    "#d6336c",
+    "#7048e8",
+    "#12a5af",
+    "#3584e4",
+    "#b7791f",
+    "#c2255c",
+]
 
 
 def _read_app_version():
@@ -14829,6 +14849,7 @@ class LayeredViewStack(Gtk.Overlay):
         self._pages = {}
         self._visible_name = ""
         self._visible_callbacks = []
+        self._hide_chat = False
 
     def add_named(self, child, name):
         self._pages[name] = child
@@ -14847,10 +14868,13 @@ class LayeredViewStack(Gtk.Overlay):
                         self.add_overlay(page)
                     except (AttributeError, TypeError):
                         pass
-                page.set_visible(self._visible_name == page_name)
+                page.set_visible(
+                    (page_name == "chat" and not self._hide_chat)
+                    or self._visible_name == page_name
+                )
             if not self._visible_name:
                 self._visible_name = "chat"
-            child.set_visible(True)
+            child.set_visible(not self._hide_chat or self._visible_name == "chat")
         else:
             if self.get_child() is not None and child.get_parent() is not self:
                 try:
@@ -14867,12 +14891,26 @@ class LayeredViewStack(Gtk.Overlay):
             return
         self._visible_name = name
         for page_name, page in self._pages.items():
-            page.set_visible(page_name == "chat" or page_name == name)
+            page.set_visible(
+                (page_name == "chat" and not self._hide_chat)
+                or page_name == name
+            )
         for callback, extra in list(self._visible_callbacks):
             try:
                 callback(self, None, *extra)
             except Exception:  # noqa: BLE001
                 pass
+
+    def set_chat_hidden(self, hidden):
+        hidden = bool(hidden)
+        if hidden == self._hide_chat:
+            return
+        self._hide_chat = hidden
+        chat = self._pages.get("chat")
+        if chat is not None:
+            chat.set_visible(
+                (not self._hide_chat) or self._visible_name == "chat"
+            )
 
     def connect(self, signal, callback, *args):
         if signal == "notify::visible-child":
@@ -15921,6 +15959,18 @@ class MainWindow(Adw.ApplicationWindow):
             "background-image: none; }"
         )
         lines.append(
+            "window.app-backdrop .about-page "
+            f"{{ background-color: alpha({settings_bg}, 0.84); "
+            "background-image: none; }"
+        )
+        lines.append(
+            "window.app-backdrop .about-page scrolledwindow, "
+            "window.app-backdrop .about-page viewport, "
+            "window.app-backdrop .about-page scroller, "
+            "window.app-backdrop .about-page .about-content "
+            "{ background-color: transparent; background-image: none; }"
+        )
+        lines.append(
             "window.app-backdrop preferencespage.settings-page-clear preferencesgroup > box, "
             "window.app-backdrop preferencespage.settings-page-clear preferencesgroup > box > list, "
             "window.app-backdrop preferencespage.settings-page-clear preferencesgroup .boxed-list, "
@@ -16013,6 +16063,13 @@ class MainWindow(Adw.ApplicationWindow):
             f"window.app-backdrop.settings-tab headerbar, "
             f"window.app-backdrop.settings-tab headerbar:backdrop {{ "
             f"background-color: alpha({settings_bg}, {settings_bg_alpha:.2f}); "
+            f"background-image: none; border-bottom: none; box-shadow: none; "
+            f"color: {fg}; }}"
+        )
+        lines.append(
+            f"window.app-backdrop.about-tab headerbar, "
+            f"window.app-backdrop.about-tab headerbar:backdrop {{ "
+            f"background-color: alpha({settings_bg}, 0.84); "
             f"background-image: none; border-bottom: none; box-shadow: none; "
             f"color: {fg}; }}"
         )
@@ -16138,6 +16195,9 @@ class MainWindow(Adw.ApplicationWindow):
                 save_config(self.cfg)
                 self._sync_interface_row()
                 return
+            # The Qt interface will reuse the shared tray helper; leave it
+            # running during the handoff instead of killing it on shutdown.
+            self._handoff_to_qt = True
             self._quit_application()
             return
         self._sync_interface_row()
@@ -16199,6 +16259,11 @@ class MainWindow(Adw.ApplicationWindow):
             area.queue_draw()
             self._mic_publish_at = 0.0
             self._publish_mic_state()
+        if hasattr(self, "about_details"):
+            try:
+                self._refresh_about_colors()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _capture_frame_default_offset(self):
         """Measure the WM/CSD delta between default and visible window size."""
@@ -16499,7 +16564,10 @@ class MainWindow(Adw.ApplicationWindow):
 
         # Settings lives in the hamburger menu; Sessions lives in the side
         # panel, leaving the in-chat header free of tab text.
-        self.view_stack.add_named(self._build_stack_page(), "settings")
+        self._build_stack_page()
+        self.about_page = self._build_about_page()
+        self.view_stack.add_named(self.settings_page, "settings")
+        self.view_stack.add_named(self.about_page, "about")
         self.view_stack.add_named(self._build_chat_page(), "chat")
         self.sessions_page = SessionsPage(
             self.continue_session,
@@ -17239,6 +17307,8 @@ class MainWindow(Adw.ApplicationWindow):
         sessions_page = getattr(self, "sessions_page", None)
         if sessions_page is not None:
             sessions_page.update_responsive_layout()
+        if hasattr(self, "about_content"):
+            self._layout_about_page()
 
     def _on_window_mapped(self, *_args):
         GLib.idle_add(self._capture_frame_default_offset)
@@ -26723,7 +26793,7 @@ class MainWindow(Adw.ApplicationWindow):
         if mode == "chat":
             self._stop_avatar_window()
             if (
-                self.view_stack.get_visible_child_name() in ("chat", "settings")
+                self.view_stack.get_visible_child_name() in ("chat", "settings", "about")
                 and self.get_visible()
             ):
                 self._start_avatar_embed()
@@ -27051,10 +27121,18 @@ class MainWindow(Adw.ApplicationWindow):
     def _on_page_changed(self, *_args):
         name = self.view_stack.get_visible_child_name()
         try:
-            if name == "settings":
+            self.view_stack.set_chat_hidden(name == "about")
+        except (AttributeError, TypeError):
+            pass
+        try:
+            if name in ("settings", "about"):
                 self.add_css_class("settings-tab")
             else:
                 self.remove_css_class("settings-tab")
+            if name == "about":
+                self.add_css_class("about-tab")
+            else:
+                self.remove_css_class("about-tab")
         except (AttributeError, TypeError):
             pass
         if name == "settings":
@@ -27070,7 +27148,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.queue_resize()
         self._apply_chat_layout()
         self._refresh_response_flash_state()
-        if name in ("chat", "settings") and self._avatar_mode() == "chat":
+        if name in ("chat", "settings", "about") and self._avatar_mode() == "chat":
             # Keep the embedded renderer alive across tab switches so the
             # avatar keeps its loaded model, camera view and current movement.
             if (
@@ -27455,7 +27533,7 @@ class MainWindow(Adw.ApplicationWindow):
         try:
             if self._avatar_mode() != "chat":
                 return False
-            if self.view_stack.get_visible_child_name() not in ("chat", "settings"):
+            if self.view_stack.get_visible_child_name() not in ("chat", "settings", "about"):
                 return False
             if not self.get_visible() or self._main_window_minimized():
                 return False
@@ -27497,7 +27575,7 @@ class MainWindow(Adw.ApplicationWindow):
         # The renderer keeps running on other tabs so its state survives the
         # switch; only upload frames while the Chat stage is actually showing.
         if (
-            self.view_stack.get_visible_child_name() not in ("chat", "settings")
+            self.view_stack.get_visible_child_name() not in ("chat", "settings", "about")
             or not self.get_visible()
             or self._main_window_minimized()
         ):
@@ -27538,7 +27616,7 @@ class MainWindow(Adw.ApplicationWindow):
         self._sync_avatar_stream_visibility()
         if (
             self._avatar_mode() != "chat"
-            or self.view_stack.get_visible_child_name() not in ("chat", "settings")
+            or self.view_stack.get_visible_child_name() not in ("chat", "settings", "about")
             or not self.get_visible()
         ):
             return True
@@ -27784,6 +27862,7 @@ class MainWindow(Adw.ApplicationWindow):
                 if self.get_visible() and self.view_stack.get_visible_child_name() in (
                     "chat",
                     "settings",
+                    "about",
                 ):
                     self._start_avatar_embed()
             else:
@@ -31413,6 +31492,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.refresh()
         self._sync_shared_chat()
         self._check_avatar_viewer_health()
+        try:
+            ensure_tray()
+        except Exception:  # noqa: BLE001
+            pass
         return True
 
     def refresh(self):
@@ -35142,30 +35225,37 @@ class MainWindow(Adw.ApplicationWindow):
         dlg.present(self)
 
     # -- about -----------------------------------------------------------
-    def show_about(self):
+    def _build_about_page(self):
         debug_on = bool(self.cfg.get("debug_mode"))
-        about = Adw.Dialog()
-        about.set_title("About · Debug Mode" if debug_on else "About")
-        fit_w, fit_h = self._fit_utility_size(
-            460, 520, min_width=220, min_height=240
-        )
-        about.set_content_width(fit_w)
-        about.set_content_height(fit_h)
-
-        toolbar = Adw.ToolbarView()
-        header = Adw.HeaderBar()
-        header.set_show_start_title_buttons(False)
-        header.set_show_end_title_buttons(False)
-        toolbar.add_top_bar(header)
-
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        page.add_css_class("about-page")
+        page.set_hexpand(True)
+        page.set_vexpand(True)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_hexpand(True)
+        scroll.set_vexpand(True)
+        host = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        host.set_hexpand(True)
+        host.set_vexpand(True)
+        host.set_halign(Gtk.Align.FILL)
+        host.set_valign(Gtk.Align.FILL)
         content = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=10,
-            margin_top=18,
-            margin_bottom=20,
-            margin_start=16,
-            margin_end=16,
+            margin_top=32,
+            margin_bottom=32,
+            margin_start=20,
+            margin_end=20,
         )
+        content.add_css_class("about-content")
+        content.set_hexpand(True)
+        content.set_vexpand(True)
+        content.set_halign(Gtk.Align.FILL)
+        content.set_valign(Gtk.Align.CENTER)
+        host.append(content)
+        scroll.set_child(host)
+        page.append(scroll)
         about_icon_path = os.path.join(
             os.path.dirname(_SRC_ROOT),
             "share/icons/hicolor/scalable/apps",
@@ -35175,12 +35265,12 @@ class MainWindow(Adw.ApplicationWindow):
             icon = Gtk.Image.new_from_file(about_icon_path)
         else:
             icon = Gtk.Image.new_from_icon_name("utilities-terminal")
-        icon.set_pixel_size(88)
+        icon.set_pixel_size(384)
         icon.set_halign(Gtk.Align.CENTER)
         content.append(icon)
 
         name = Gtk.Label(label="Rosark")
-        name.add_css_class("title-1")
+        name.add_css_class("about-name")
         name.set_wrap(True)
         name.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
         name.set_justify(Gtk.Justification.CENTER)
@@ -35188,6 +35278,7 @@ class MainWindow(Adw.ApplicationWindow):
 
         version = Gtk.Label(label=f"Version {APP_VERSION}")
         version.add_css_class("dim-label")
+        version.add_css_class("about-version")
         version.set_halign(Gtk.Align.CENTER)
         content.append(version)
 
@@ -35225,54 +35316,57 @@ class MainWindow(Adw.ApplicationWindow):
         debug_badge.set_visible(debug_on)
         content.append(debug_badge)
 
-        # Details sit directly under the version number instead of inside a
-        # collapsed expander that has to be clicked first.
         details = Gtk.Label()
-        details.set_markup(
-            "Rosark is a local AI desktop control center for "
-            "running and managing local and API language models, "
-            "tools, MCP servers, voice chat with wake word and speech, "
-            "sessions, and customizable VRM avatars, themes, movements and "
-            "lighting — with switchable GTK 4 and Qt 6 interfaces.\n\n"
-            'By <a href="https://www.landriders7th.com">LandRiders7th</a>'
-        )
+        details.add_css_class("about-details")
         details.set_wrap(True)
         details.set_justify(Gtk.Justification.CENTER)
         details.set_max_width_chars(42)
-
         details.connect("activate-link", on_details_link)
         content.append(details)
 
-        close_btn = Gtk.Button(label="Close")
-        close_btn.add_css_class("suggested-action")
-        close_btn.set_halign(Gtk.Align.CENTER)
-        close_btn.set_margin_top(6)
-        close_btn.connect("clicked", lambda *_: about.close())
-        content.append(close_btn)
+        credits_title = Gtk.Label()
+        credits_title.add_css_class("about-credits-title")
+        credits_title.set_markup("<b>Special Thanks to:</b>")
+        credits_title.set_halign(Gtk.Align.CENTER)
+        content.append(credits_title)
+        credits_names = Gtk.Label()
+        credits_names.add_css_class("about-credits-names")
+        credits_names.set_wrap(True)
+        credits_names.set_justify(Gtk.Justification.CENTER)
+        credits_names.set_max_width_chars(42)
+        content.append(credits_names)
 
-        state = {"count": 0, "last": 0.0, "closed": False}
-        try:
-            about.connect(
-                "closed", lambda *_a: state.__setitem__("closed", True)
-            )
-        except (AttributeError, TypeError):
-            pass
+        self.about_content = content
+        self.about_logo = icon
+        self.about_details = details
+        self.about_credits_names = credits_names
+        self._about_wrap_labels = (details, credits_names)
+        self._refresh_about_colors()
+        provider = Gtk.CssProvider()
+        for target in (name, version, details, credits_title, credits_names):
+            try:
+                target.get_style_context().add_provider(
+                    provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        self._about_css_provider = provider
+
+        GLib.idle_add(lambda: (self._layout_about_page(), False)[1])
+
+        state = {"count": 0, "last": 0.0}
 
         def show_update_if_newer(remote_version):
-            if state.get("closed"):
-                return False
             if is_newer_remote_version(remote_version):
                 latest = str(remote_version).strip().lstrip("vV")
                 update_label.set_text(f"Update available · v{latest}")
-                update_btn.set_tooltip_text(
-                    f"Open GitHub to get Rosark {latest}"
-                )
+                update_btn.set_tooltip_text(f"Open GitHub to get Rosark {latest}")
                 update_btn.set_visible(True)
             else:
                 update_btn.set_visible(False)
             return False
 
-        self._check_github_update(show_update_if_newer)
+        self._about_update_callback = show_update_if_newer
 
         def on_version_pressed(_gesture, _pressed, _x, _y):
             now = time.monotonic()
@@ -35284,19 +35378,118 @@ class MainWindow(Adw.ApplicationWindow):
                 state["count"] = 0
                 self._set_debug_mode(True)
                 debug_badge.set_visible(True)
-                about.set_title("About · Debug Mode")
 
         gesture = Gtk.GestureClick()
         gesture.connect("pressed", on_version_pressed)
         version.add_controller(gesture)
+        self.about_debug_badge = debug_badge
+        return page
 
-        about_scroll = Gtk.ScrolledWindow()
-        about_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        about_scroll.set_vexpand(True)
-        about_scroll.set_child(content)
-        toolbar.set_content(about_scroll)
-        about.set_child(toolbar)
-        about.present(self)
+    def _refresh_about_colors(self):
+        details = getattr(self, "about_details", None)
+        if details is None:
+            return
+        try:
+            colors = getattr(self, "current_colors", None)
+            if not colors:
+                colors = DARK_COLORS if self._effective_theme_dark() else LIGHT_COLORS
+            bg_hex = "#%06x" % colors["bg"]
+            about_bg = self._in_chat_background_base_color(bg_hex)
+            developer_color = contrast_fg(about_bg)
+        except Exception:  # noqa: BLE001
+            developer_color = "#ffffff"
+        details.set_markup(
+            "A Feature packed AI control center for any Local or Remote "
+            "Large Language Model [>~0]/\n\n"
+            "By "
+            f'<span foreground="{developer_color}">'
+            '<a href="https://www.landriders7th.com">LandRiders7th</a>'
+            "</span>"
+        )
+        names_label = getattr(self, "about_credits_names", None)
+        if names_label is not None:
+            lines = []
+            for index, raw_name in enumerate(DONOR_CREDITS):
+                name = str(raw_name).strip()
+                if not name:
+                    continue
+                color = CREDIT_COLORS[index % len(CREDIT_COLORS)]
+                lines.append(
+                    f'<span foreground="{color}">'
+                    f"{GLib.markup_escape_text(name)}</span>"
+                )
+            names_label.set_markup("\n".join(lines) if lines else "No donors yet")
+
+    def _layout_about_page(self, *_args):
+        content = getattr(self, "about_content", None)
+        if content is None:
+            return False
+        try:
+            width = int(self.get_width() or 0)
+            height = int(self.get_height() or 0)
+        except (AttributeError, TypeError):
+            width, height = 0, 0
+        if width <= 1:
+            width = 1080
+        if height <= 1:
+            height = 760
+        inner_w, inner_h = width, height
+        page = getattr(self, "about_page", None)
+        if page is not None:
+            try:
+                if int(page.get_width() or 0) > 1:
+                    inner_w = int(page.get_width())
+                if int(page.get_height() or 0) > 1:
+                    inner_h = int(page.get_height())
+            except (AttributeError, TypeError):
+                pass
+        scale = max(0.72, min(3.2, min(width / 1080.0, height / 760.0)))
+        desired_logo = int(round(384 * scale))
+        max_logo = max(1, min(inner_w - 6, inner_h - 6))
+        logo_size = max(1, min(desired_logo, max_logo))
+        side = max(14, min(140, int(round(width * 0.06))))
+        if logo_size >= inner_w - 2 * side:
+            side = max(3, (inner_w - logo_size) // 2)
+        vertical = max(16, int(round(32 * scale)))
+        content.set_margin_start(side)
+        content.set_margin_end(side)
+        content.set_margin_top(vertical)
+        content.set_margin_bottom(vertical)
+        content.set_spacing(max(8, int(round(12 * scale))))
+        logo = getattr(self, "about_logo", None)
+        if logo is not None:
+            logo.set_pixel_size(logo_size)
+        wrap_chars = max(28, min(88, int(width / max(12.5, 14.0 * scale))))
+        for label in getattr(self, "_about_wrap_labels", ()):
+            label.set_max_width_chars(wrap_chars)
+        provider = getattr(self, "_about_css_provider", None)
+        if provider is not None:
+            css = (
+                f".about-name {{ font-size: {max(26, int(round(38 * scale)))}px; "
+                "font-weight: 800; }\n"
+                f".about-version {{ font-size: {max(12, int(round(17 * scale)))}px; }}\n"
+                f".about-details {{ font-size: {max(13, int(round(18 * scale)))}px; }}\n"
+                f".about-credits-title {{ font-size: {max(14, int(round(20 * scale)))}px; "
+                "font-weight: 700; }\n"
+                f".about-credits-names {{ font-size: {max(13, int(round(18 * scale)))}px; }}\n"
+            )
+            try:
+                provider.load_from_string(css)
+            except AttributeError:
+                provider.load_from_data(css.encode("utf-8"))
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+    def show_about(self, *_args):
+        if hasattr(self, "about_page"):
+            self.view_stack.set_visible_child_name("about")
+            GLib.idle_add(lambda: (self._layout_about_page(), False)[1])
+        if hasattr(self, "about_debug_badge"):
+            self.about_debug_badge.set_visible(bool(self.cfg.get("debug_mode")))
+        callback = getattr(self, "_about_update_callback", None)
+        if callback is not None:
+            self._check_github_update(callback)
 
 
 # ── tray helpers ─────────────────────────────────────────────────────────────
@@ -35374,8 +35567,9 @@ class App(Adw.Application):
         self.connect("shutdown", self._on_shutdown)
 
     def _on_shutdown(self, *_args):
-        stop_tray()
         window = self.window
+        if not (window is not None and getattr(window, "_handoff_to_qt", False)):
+            stop_tray()
         if window is not None:
             if hasattr(window, "_hide_desktop_bubble"):
                 window._hide_desktop_bubble()
@@ -35391,7 +35585,8 @@ class App(Adw.Application):
     def _on_app_action(self, _action, _param, name):
         window = self.window
         if name == "quit":
-            stop_tray()
+            if not (window is not None and getattr(window, "_handoff_to_qt", False)):
+                stop_tray()
             if window is not None:
                 window.destroy()
             self.quit()

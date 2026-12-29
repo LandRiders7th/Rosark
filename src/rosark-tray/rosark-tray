@@ -709,8 +709,13 @@ def _qt_send_action(action):
         return False
 
 
-def app_action(action):
-    """Tell the main app to show/hide/quit; launch it if it is not running."""
+def app_action(action, wait=False):
+    """Tell the main app to show/hide/quit; launch it if it is not running.
+
+    Pass wait=True for actions that terminate the tray process (Quit Rosark)
+    so the D-Bus/socket delivery finishes before Gtk.main_quit() exits the
+    helper and daemon threads are torn down.
+    """
 
     def launch():
         target = QT_GUI if (_qt_running() and QT_GUI) else GTK_APP
@@ -775,7 +780,10 @@ def app_action(action):
             elif action.startswith("voice-input") and _qt_running():
                 launch()
 
-    threading.Thread(target=work, daemon=True).start()
+    if wait:
+        work()
+    else:
+        threading.Thread(target=work, daemon=True).start()
 
 
 def run_stack(*args):
@@ -994,7 +1002,12 @@ def main():
     # Login and tray preferences stay in Settings → Preferences.
 
     quit_item = Gtk.MenuItem(label="Quit Rosark")
-    quit_item.connect("activate", lambda _w: (app_action("quit"), Gtk.main_quit()))
+
+    def quit_rosark(_item):
+        app_action("quit", wait=True)
+        Gtk.main_quit()
+
+    quit_item.connect("activate", quit_rosark)
     menu.append(quit_item)
 
     update_state = {"running": False, "checked": 0.0, "remote": ""}

@@ -9,6 +9,7 @@ import array
 import base64
 import difflib
 import glob
+import html
 import importlib.machinery
 import importlib.util
 import json
@@ -557,6 +558,7 @@ def _qt_stylesheet(state):
             background-color: {"#3c3c48" if state.get("dark") else "#e2e2e8"};
         }}
         QFrame#titleBar[settings="true"] {{ background-color: {panel_bg}; }}
+        QFrame#titleBar[about="true"] {{ background-color: {panel_surface}; }}
         QToolButton#titleFlatButton {{
             background-color: transparent; border: none; color: {fg};
             padding: 0; border-radius: 8px; font-size: 13px;
@@ -691,6 +693,12 @@ def _qt_stylesheet(state):
             background-color: {_rgba(settings_bg, 0.84)};
             color: {fg}; border: none; outline: 0; border-radius: 8px;
         }}
+        QWidget#aboutHost, QWidget#aboutColumn,
+        QScrollArea#aboutScroll {{ background-color: transparent; border: none; }}
+        QFrame#aboutCard {{
+            background-color: transparent;
+            border: none;
+        }}
         QFrame#sessionsResizeGrip {{ background: transparent; }}
         QFrame#sessionsResizeGrip:hover {{
             background-color: {button_bg}; border-radius: 3px;
@@ -706,6 +714,7 @@ def _qt_stylesheet(state):
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
         QWidget#settingsPage {{ background-color: {panel_bg}; }}
+        QWidget#aboutPage {{ background-color: {panel_surface}; }}
         QPushButton#sectionHeader, QPushButton#settingsSectionHeader {{
             background-color: transparent; border: none; text-align: left;
             padding: 4px 8px; border-radius: 10px;
@@ -739,7 +748,6 @@ def _qt_stylesheet(state):
         }}
         QLabel#settingTitle {{ font-size: 15px; color: {fg}; }}
         QLabel#settingSubtitle {{ font-size: 12px; color: {muted}; }}
-        QLabel#aboutTitle {{ font-size: 26px; font-weight: 700; }}
         QLineEdit, QPlainTextEdit {{
             background-color: {field_bg}; color: {fg};
             border: 1px solid {border}; border-radius: 8px;
@@ -14660,10 +14668,15 @@ class DiagnosticsDialog(UtilityDialog):
         lines.append("[Window and layout]")
         lines.append(f"Window visible: {self.window_ref.isVisible()}")
         lines.append(f"Window size: {self.window_ref.width()}x{self.window_ref.height()}")
+        current_page = self.window_ref.content.currentWidget()
         page = (
-            "settings"
-            if self.window_ref.content.currentWidget() is self.window_ref.settings_page
-            else "chat"
+            "about"
+            if current_page is getattr(self.window_ref, "about_page", None)
+            else (
+                "settings"
+                if current_page is self.window_ref.settings_page
+                else "chat"
+            )
         )
         lines.append(f"Visible page: {page}")
         lines.append(
@@ -14991,6 +15004,233 @@ class SessionsResizeGrip(QtWidgets.QFrame):
         super().mouseReleaseEvent(event)
 
 
+class AboutPage(QtWidgets.QWidget):
+    """About tab styled like the Settings page with the same translucent card."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.window_ref = window
+        self._state = {}
+        self.setObjectName("aboutPage")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setObjectName("aboutScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        outer.addWidget(self.scroll)
+        host = QtWidgets.QWidget()
+        host.setObjectName("aboutHost")
+        host_layout = QtWidgets.QVBoxLayout(host)
+        host_layout.setContentsMargins(20, 24, 20, 40)
+        host_layout.setAlignment(Qt.AlignCenter)
+        self.host_layout = host_layout
+        column = QtWidgets.QWidget()
+        column.setObjectName("aboutColumn")
+        column.setMaximumWidth(576)
+        column.setMinimumWidth(300)
+        self.column = column
+        col_layout = QtWidgets.QVBoxLayout(column)
+        col_layout.setContentsMargins(0, 0, 0, 0)
+        col_layout.setSpacing(12)
+        self.col_layout = col_layout
+        card = QtWidgets.QFrame()
+        card.setObjectName("aboutCard")
+        card_layout = QtWidgets.QVBoxLayout(card)
+        card_layout.setContentsMargins(24, 24, 24, 28)
+        card_layout.setSpacing(10)
+        self.card_layout = card_layout
+        self.logo_label = QtWidgets.QLabel()
+        self.logo_label.setAlignment(Qt.AlignCenter)
+        if not window.logo.isNull():
+            self.logo_label.setPixmap(
+                window.logo.scaled(
+                    384, 384, Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+            )
+        card_layout.addWidget(self.logo_label)
+        self.title = QtWidgets.QLabel("Rosark")
+        self.title.setObjectName("aboutTitle")
+        self.title.setAlignment(Qt.AlignCenter)
+        self.title.setWordWrap(True)
+        card_layout.addWidget(self.title)
+        state = {"count": 0, "last": 0.0}
+        self.version = QtWidgets.QLabel(f"Version {APP_VERSION}")
+        self.version.setObjectName("aboutVersion")
+        self.version.setAlignment(Qt.AlignCenter)
+        self.version.setCursor(Qt.PointingHandCursor)
+        self.version.installEventFilter(self)
+        card_layout.addWidget(self.version)
+        self.update_btn = ThemedTextButton(
+            "software-update-available-symbolic",
+            "Update available",
+            "⬆",
+            icon_size=14,
+            tooltip="Open GitHub to download the latest version",
+            color_role="accent_fg",
+        )
+        self.update_btn.setObjectName("primaryButton")
+        self.update_btn.clicked.connect(window.open_update_url)
+        self.update_btn.setVisible(False)
+        self.update_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed
+        )
+        card_layout.addWidget(self.update_btn, 0, Qt.AlignCenter)
+        self.debug_badge = QtWidgets.QLabel("Debug Mode")
+        self.debug_badge.setAlignment(Qt.AlignCenter)
+        self.debug_badge.setToolTip("Debug mode is enabled")
+        self.debug_badge.setVisible(bool(window.cfg.get("debug_mode")))
+        card_layout.addWidget(self.debug_badge, 0, Qt.AlignCenter)
+        self.desc = QtWidgets.QLabel()
+        self.desc.setObjectName("aboutDesc")
+        self.desc.setTextFormat(Qt.RichText)
+        self.desc.setOpenExternalLinks(True)
+        self.desc.setWordWrap(True)
+        self.desc.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(self.desc)
+        self.credits = QtWidgets.QLabel()
+        self.credits.setObjectName("aboutCredits")
+        self.credits.setTextFormat(Qt.RichText)
+        self.credits.setWordWrap(True)
+        self.credits.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(self.credits)
+        col_layout.addWidget(card)
+        host_layout.addWidget(column)
+        self.scroll.setWidget(host)
+        self._about_state = state
+        self.apply_theme(window.theme_state or {})
+        self._apply_responsive_layout()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self):
+        width = int(self.width() or 0)
+        height = int(self.height() or 0)
+        if width <= 1:
+            width = int(self.window_ref.width() or 0) or 1080
+        if height <= 1:
+            height = int(self.window_ref.height() or 0) or 760
+        scale = max(0.72, min(3.2, min(width / 1080.0, height / 760.0)))
+        desired_logo = int(round(384 * scale))
+        max_logo = max(1, min(width - 6, height - 6))
+        logo_size = max(1, min(desired_logo, max_logo))
+        side = max(14, min(140, int(round(width * 0.06))))
+        if logo_size >= width - 2 * side:
+            side = max(3, (width - logo_size) // 2)
+        top = max(16, int(round(24 * scale)))
+        bottom = max(20, int(round(40 * scale)))
+        self.host_layout.setContentsMargins(side, top, side, bottom)
+        self.col_layout.setSpacing(max(6, int(round(12 * scale))))
+        self.card_layout.setSpacing(max(6, int(round(10 * scale))))
+        max_col = max(120, width - 2 * side)
+        self.column.setFixedWidth(max_col)
+        if not self.window_ref.logo.isNull():
+            self.logo_label.setPixmap(
+                self.window_ref.logo.scaled(
+                    logo_size,
+                    logo_size,
+                    Qt.KeepAspectRatio,
+                    Qt.SmoothTransformation,
+                )
+            )
+        name_px = max(26, int(round(38 * scale)))
+        version_px = max(12, int(round(17 * scale)))
+        body_px = max(13, int(round(18 * scale)))
+        self.setStyleSheet(
+            f"QLabel#aboutTitle {{ font-size: {name_px}px; font-weight: 700; }}\n"
+            f"QLabel#aboutVersion {{ font-size: {version_px}px; }}\n"
+            f"QLabel#aboutDesc, QLabel#aboutCredits {{ font-size: {body_px}px; }}"
+        )
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "version", None):
+            if (
+                event.type() == QtCore.QEvent.MouseButtonPress
+                and event.button() == Qt.LeftButton
+            ):
+                now = time.monotonic()
+                state = self._about_state
+                if now - state["last"] > 2.0:
+                    state["count"] = 0
+                state["last"] = now
+                state["count"] += 1
+                if state["count"] >= 7:
+                    state["count"] = 0
+                    self.window_ref._set_debug_mode(True)
+                    self.debug_badge.setVisible(True)
+        return super().eventFilter(obj, event)
+
+    def apply_theme(self, state):
+        self._state = state or {}
+        fg = self._state.get("fg", "#f2f2f2")
+        error = self._state.get("error_color", "#c01c28")
+        try:
+            settings_bg = self._state.get("settings_bg") or self._state.get("bg", "#000000")
+            developer_color = core.contrast_fg(settings_bg)
+        except Exception:  # noqa: BLE001
+            developer_color = "#ffffff"
+        self.desc.setText(
+            f'<div style="color:{fg};">A Feature packed AI control center for '
+            "any Local or Remote Large Language Model [>~0]/"
+            f'<br><br>By <span style="color:{developer_color};">'
+            '<a href="https://www.landriders7th.com" '
+            f'style="color:{developer_color}; text-decoration:none;">'
+            "LandRiders7th</a></span>"
+            "</div>"
+        )
+        donor_credits = getattr(core, "DONOR_CREDITS", []) or []
+        palette = getattr(core, "CREDIT_COLORS", []) or [
+            "#e67e22", "#2e9e4f", "#d6336c", "#7048e8",
+            "#12a5af", "#3584e4", "#b7791f", "#c2255c",
+        ]
+        names_parts = []
+        for index, raw_name in enumerate(donor_credits):
+            name = str(raw_name).strip()
+            if not name:
+                continue
+            color = palette[index % len(palette)]
+            names_parts.append(
+                f'<span style="color:{color};">{html.escape(name)}</span>'
+            )
+        names = "<br>".join(names_parts)
+        self.credits.setText(
+            f'<div style="color:{fg};"><b>Special Thanks to:</b><br>'
+            f'{names if names else "No donors yet"}</div>'
+        )
+        self.debug_badge.setStyleSheet(
+            f"QLabel {{ background-color: {_rgba(error, 0.18)}; "
+            f"color: {error}; border: 1px solid {_rgba(error, 0.55)}; "
+            "border-radius: 99px; padding: 3px 10px; font-weight: 600; }}"
+        )
+        try:
+            self.update_btn.apply_theme(self._state)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def refresh_from_cfg(self):
+        self.debug_badge.setVisible(bool(self.window_ref.cfg.get("debug_mode")))
+
+    def refresh_update(self):
+        def show_update_if_newer(remote_version):
+            try:
+                newer = core.is_newer_remote_version(remote_version)
+            except Exception:  # noqa: BLE001
+                newer = False
+            if newer:
+                latest = str(remote_version).strip().lstrip("vV")
+                self.update_btn.setText(f"Update available · v{latest}")
+                self.update_btn.setToolTip(f"Open GitHub to get Rosark {latest}")
+                self.update_btn.setVisible(True)
+            else:
+                self.update_btn.setVisible(False)
+
+        self.window_ref._check_github_update(show_update_if_newer)
+
+
 class RosarkQtWindow(QtWidgets.QMainWindow):
     update_checked = Signal(str)
     instance_action = Signal(str)
@@ -15157,8 +15397,10 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
         root_layout.addWidget(self.content, 1)
         self.chat_page = ChatPage(self, self.logo)
         self.settings_page = SettingsPage(self)
+        self.about_page = AboutPage(self)
         self.content.addWidget(self.chat_page)
         self.content.addWidget(self.settings_page)
+        self.content.addWidget(self.about_page)
 
         self.sessions_panel = QtWidgets.QFrame(self.foreground)
         self.sessions_panel.setObjectName("sessionsPanel")
@@ -15269,6 +15511,7 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
         self._bg_timer = None
         self._force_quit = False
         self._closed = False
+        self._handoff_to_gtk = False
         self._avatar_window_proc = None
         self._resize_grips = []
         for edges in (
@@ -15431,7 +15674,11 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
         fg = state.get("fg", "#f2f2f2")
         accent = state.get("accent", "#3584e4")
         accent_fg = state.get("accent_fg", "#ffffff")
-        is_settings = self.content.currentWidget() is self.settings_page
+        current = self.content.currentWidget()
+        is_settings = current in (
+            self.settings_page,
+            getattr(self, "about_page", None),
+        )
         self.titlebar.back_btn.setVisible(bool(is_settings))
         set_icon_button(
             self.titlebar.back_btn,
@@ -15461,10 +15708,17 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
             session_btn.blockSignals(False)
         self._repolish(session_btn)
         self.titlebar.setProperty("settings", bool(is_settings))
+        self.titlebar.setProperty(
+            "about",
+            self.content.currentWidget() is getattr(self, "about_page", None),
+        )
         self._repolish(self.titlebar)
 
     def on_title_left_clicked(self):
-        if self.content.currentWidget() is self.settings_page:
+        if self.content.currentWidget() in (
+            self.settings_page,
+            getattr(self, "about_page", None),
+        ):
             self.show_chat()
         self.show_sessions = not self.show_sessions
         self._set_sessions_visible(self.show_sessions)
@@ -15497,6 +15751,7 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
 
     def show_settings(self):
         self.chat_page.clear_session_preview()
+        self.chat_page.setVisible(True)
         self.content.setCurrentWidget(self.settings_page)
         self.settings_page.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         self.chat_page.stack.setVisible(False)
@@ -15596,128 +15851,25 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
                 app.quit()
 
     def show_about(self):
-        debug_on = bool(self.cfg.get("debug_mode"))
-        dlg = QtWidgets.QDialog(self)
-        dlg.setWindowTitle("About · Debug Mode" if debug_on else "About")
-        dlg.setModal(True)
-        dlg.setFixedWidth(460)
-        dlg.setMaximumHeight(520)
-        layout = QtWidgets.QVBoxLayout(dlg)
-        layout.setContentsMargins(16, 18, 16, 20)
-        layout.setSpacing(10)
-        logo = QtWidgets.QLabel()
-        logo.setAlignment(Qt.AlignCenter)
-        if not self.logo.isNull():
-            logo.setPixmap(
-                self.logo.scaled(
-                    88, 88, Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-            )
-        layout.addWidget(logo)
-        title = QtWidgets.QLabel("Rosark")
-        title.setObjectName("aboutTitle")
-        title.setAlignment(Qt.AlignCenter)
-        title.setWordWrap(True)
-        layout.addWidget(title)
-        state = {"count": 0, "last": 0.0, "closed": False}
-
-        class _VersionLabel(QtWidgets.QLabel):
-            def mousePressEvent(self, event):
-                if event.button() == Qt.LeftButton:
-                    now = time.monotonic()
-                    if now - state["last"] > 2.0:
-                        state["count"] = 0
-                    state["last"] = now
-                    state["count"] += 1
-                    if state["count"] >= 7:
-                        state["count"] = 0
-                        self.window_ref._set_debug_mode(True)
-                        debug_badge.setVisible(True)
-                        dlg.setWindowTitle("About · Debug Mode")
-                super().mousePressEvent(event)
-
-        version = _VersionLabel(f"Version {APP_VERSION}", dlg)
-        version.window_ref = self
-        version.setObjectName("settingSubtitle")
-        version.setAlignment(Qt.AlignCenter)
-        version.setCursor(Qt.PointingHandCursor)
-        layout.addWidget(version)
-
-        update_btn = ThemedTextButton(
-            "software-update-available-symbolic",
-            "Update available",
-            "⬆",
-            icon_size=14,
-            tooltip="Open GitHub to download the latest version",
-            color_role="accent_fg",
-        )
-        update_btn.setObjectName("primaryButton")
-        update_btn.clicked.connect(self.open_update_url)
-        update_btn.setVisible(False)
-        update_btn.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed
-        )
-        layout.addWidget(update_btn, 0, Qt.AlignCenter)
-        debug_badge = QtWidgets.QLabel("Debug Mode")
-        accent = (self.theme_state or {}).get("accent", "#3584e4")
-        error = (self.theme_state or {}).get("error_color", "#c01c28")
-        debug_badge.setAlignment(Qt.AlignCenter)
-        debug_badge.setStyleSheet(
-            f"QLabel {{ background-color: {_rgba(error, 0.18)}; "
-            f"color: {error}; border: 1px solid {_rgba(error, 0.55)}; "
-            "border-radius: 99px; padding: 3px 10px; font-weight: 600; }}"
-        )
-        debug_badge.setToolTip("Debug mode is enabled")
-        debug_badge.setVisible(debug_on)
-        layout.addWidget(debug_badge, 0, Qt.AlignCenter)
-        desc = QtWidgets.QLabel()
-        desc.setTextFormat(Qt.RichText)
-        desc.setOpenExternalLinks(True)
-        desc.setWordWrap(True)
-        desc.setAlignment(Qt.AlignCenter)
-        fg = (self.theme_state or {}).get("fg", "#f2f2f2")
-        desc.setText(
-            f'<div style="color:{fg};">Rosark is a local AI desktop control '
-            "center for running and managing local and API language models, "
-            "tools, MCP servers, voice chat with wake word and speech, "
-            "sessions, and customizable VRM avatars, themes, movements and "
-            "lighting — with switchable GTK 4 and Qt 6 interfaces."
-            f'<br><br>By <a href="https://www.landriders7th.com" '
-            f'style="color:{accent}; text-decoration:none;">LandRiders7th</a>'
-            "</div>"
-        )
-        layout.addWidget(desc)
-
-        def show_update_if_newer(remote_version):
-            if state.get("closed"):
-                return
-            try:
-                newer = core.is_newer_remote_version(remote_version)
-            except Exception:  # noqa: BLE001
-                newer = False
-            if newer:
-                latest = str(remote_version).strip().lstrip("vV")
-                update_btn.setText(f"Update available · v{latest}")
-                update_btn.setToolTip(f"Open GitHub to get Rosark {latest}")
-                update_btn.setVisible(True)
-            else:
-                update_btn.setVisible(False)
-
-        close_btn = QtWidgets.QPushButton("Close")
-        close_btn.setObjectName("primaryButton")
-        close_btn.setSizePolicy(
-            QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed
-        )
-        close_btn.clicked.connect(dlg.accept)
-        layout.addWidget(close_btn, 0, Qt.AlignCenter)
+        self.chat_page.clear_session_preview()
+        self.content.setCurrentWidget(self.about_page)
+        self.chat_page.setVisible(False)
+        self.chat_page.stack.setVisible(False)
+        self.chat_page.top_row.setVisible(False)
+        self.chat_page.composer_stack.setVisible(False)
+        self.show_sessions = False
+        self.sessions_panel.hide()
+        self.update_titlebar()
+        if self.avatar_mode() == "chat":
+            self._send_avatar_control({"type": "settings-tab", "active": True})
+        self._sync_avatar_stream_visibility()
+        self.about_page.refresh_from_cfg()
+        self.about_page.refresh_update()
+        self.about_page._apply_responsive_layout()
         try:
-            dlg.finished.connect(lambda *_a: state.__setitem__("closed", True))
-        except Exception:  # noqa: BLE001
+            self.about_page.scroll.verticalScrollBar().setValue(0)
+        except (AttributeError, RuntimeError):
             pass
-        apply_theme_to_tree(dlg, self.theme_state or {})
-        update_btn.apply_theme(self.theme_state or {})
-        self._check_github_update(show_update_if_newer)
-        dlg.exec()
 
     def load_latest_session(self):
         groups = {}
@@ -15826,6 +15978,8 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
         apply_theme_to_tree(self, state)
         self.chat_page.apply_theme(state)
         self.settings_page.apply_theme(state)
+        if hasattr(self, "about_page"):
+            self.about_page.apply_theme(state)
         self.titlebar.apply_theme(state)
         self._sync_foreground_layout()
         self._update_session_icons(state)
@@ -15936,6 +16090,7 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
                 core.save_config(self.cfg)
                 self.settings_page.sync_interface_controls()
                 return
+            self._handoff_to_gtk = True
             self._force_quit = True
             self.close()
             return
@@ -16464,7 +16619,10 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
                     self._send_avatar_control(
                         {"type": "session-preview", "active": True}
                     )
-                if self.content.currentWidget() is self.settings_page:
+                if self.content.currentWidget() in (
+                    self.settings_page,
+                    getattr(self, "about_page", None),
+                ):
                     self._send_avatar_control(
                         {"type": "settings-tab", "active": True}
                     )
@@ -17718,7 +17876,7 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
                 {
                     "type": "settings-tab",
                     "active": self.content.currentWidget()
-                    is self.settings_page,
+                    in (self.settings_page, getattr(self, "about_page", None)),
                 }
             )
         self._refresh_response_flash_state()
@@ -18602,10 +18760,11 @@ class RosarkQtWindow(QtWidgets.QMainWindow):
             pass
         self._stop_desktop_viewer()
         self._stop_instance_server()
-        try:
-            core.stop_tray()
-        except Exception:  # noqa: BLE001
-            pass
+        if not getattr(self, "_handoff_to_gtk", False):
+            try:
+                core.stop_tray()
+            except Exception:  # noqa: BLE001
+                pass
         canvas = getattr(self.chat_page, "avatar_canvas", None)
         if canvas is not None:
             try:
