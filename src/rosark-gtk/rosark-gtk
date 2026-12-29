@@ -118,7 +118,7 @@ def _read_app_version():
             continue
         if value:
             return value[:40]
-    return "0.1.2"
+    return "0.214.45"
 
 
 APP_VERSION = _read_app_version()
