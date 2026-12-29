@@ -101,6 +101,17 @@ docs/                 CLI reference
 scripts/              helper scripts (rebrand, dev checks)
 ```
 
+## TODO
+
+- [ ] Add automated GUI regression tests for the GTK and Qt interfaces
+- [ ] Add integration tests for the tray helper, desktop bubble and VRM viewer lifecycle
+- [ ] Polish small-screen and mobile layouts across all tabs, libraries and dialogs
+- [ ] Add guided Spout2/PipeWire and OBS setup diagnostics
+- [ ] Document custom LLM backends, MCP servers and movement setup
+- [ ] Automate release changelogs and GitHub/AUR publishing
+- [ ] Continue reducing idle CPU and RAM usage in the UI and viewer
+- [ ] Keep GTK and Qt interfaces at full visual and behavioral parity
+
 ## Third-party components
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Bundled MIT-licensed:
